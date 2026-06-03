@@ -1,0 +1,42 @@
+---
+description: Crew/task patterns specific to this repo (LLM tiers, guardrails, context)
+globs: "src/hunt_job/**/*.{py,yaml}"
+alwaysApply: false
+---
+
+# Crew & Task Patterns (hunt_job)
+
+## Pipeline (sequential)
+
+`research_task` → `analyze_task` → `match_task` → `improve_task` → `report_task`
+
+Context: `report_task` uses `match_task` + `improve_task` only (not raw `research_task` — saves tokens).
+
+## LLM tiers (`crew.py`)
+
+| Agent | Model tier | Notes |
+|-------|------------|--------|
+| job_researcher, job_matcher | `llm_smart` (Sonnet) | Has Serper tools; `max_iter` 5 (proxy) / 8 |
+| cv_analyzer, cv_improver, final_reporter | `llm_cheap` / `llm_report` (Haiku) | No tools |
+
+## Structured JSON — use guardrails, NOT `output_json`
+
+```python
+# ✅ This project
+Task(..., guardrail=json_output_guardrail(JobList))
+
+# ❌ Avoid — LLM returns ```json fences → Pydantic crash at call time
+Task(..., output_json=JobList)
+```
+
+Parser: `utils/json_parse.py`. Factory: `guardrails.json_output_guardrail(model)`.
+
+Research output shape: `{"jobs": [...]}` (see `schemas.JobList`).
+
+## New agent/task checklist
+
+1. Add YAML keys in **both** `agents.yaml` and `tasks.yaml`.
+2. Method names in `crew.py` must match YAML keys exactly.
+3. Use `# type: ignore[index]` on `self.agents_config["key"]`.
+4. Set `allow_delegation=False` on specialists.
+5. If task needs JSON: add Pydantic model in `schemas.py` + guardrail, not `output_json`.

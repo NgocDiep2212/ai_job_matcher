@@ -1,0 +1,12 @@
+streamlit
+python-dotenv
+unstructured[pdf]
+pdfplumber
+python-docx
+docx2pdf
+pydantic
+sentence-transformers
+chromadb
+playwright
+langchain-community
+langchain-openai  # fallback nếu cần

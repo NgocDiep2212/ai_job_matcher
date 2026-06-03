@@ -1,0 +1,37 @@
+[project]
+name = "hunt_job"
+version = "0.1.0"
+description = "AI Job Matcher Agent using CrewAI 2026"
+authors = [{ name = "Diep Trinh", email = "ngocdiep04112002@gmail.com" }]
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "streamlit>=1.38.0",
+    "unstructured[pdf]>=0.16.0",
+    "pdfplumber>=0.11.0",
+    "python-docx>=1.1.2",
+    "sentence-transformers>=3.0.0",
+    "chromadb>=0.5.0",
+    "playwright>=1.48.0",
+    "pydantic>=2.9.0",
+    "python-dotenv>=1.0.0",
+    "litellm>=1.86.0",
+    "crewai[anthropic,google-genai]>=1.14.5",
+    "crewai-tools>=1.14.5",
+    "matplotlib>=3.9.0",
+    "pandas>=2.2.0",
+    "pytesseract>=0.3.13",
+    "pymupdf>=1.26.7",
+    "pillow>=12.2.0",
+    "markdown>=3.10.2",
+]
+
+[project.scripts]
+hunt_job = "hunt_job.main:run"
+run_crew = "hunt_job.main:run"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.crewai]
+type = "crew"
