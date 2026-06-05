@@ -18,3 +18,9 @@ temp_cv_*
 # CrewAI memory / cache
 db/
 .crewai/
+
+# Agent documentation
+AGENTS.md
+
+# Cursor rules and skills
+.cursor/
