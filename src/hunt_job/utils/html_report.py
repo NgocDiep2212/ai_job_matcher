@@ -8,7 +8,6 @@ from typing import Any
 import markdown
 
 REPORT_CSS = """
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 :root {
   --bg:       #f5f7fa;
   --surface:  #ffffff;
@@ -26,7 +25,8 @@ REPORT_CSS = """
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
-  font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+  font-family: 'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont,
+               'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
   background: var(--bg);
   color: var(--text);
   line-height: 1.6;
@@ -146,16 +146,21 @@ body {
   transition: color .15s, border-color .15s;
 }
 .content a:hover { color: #1d4ed8; border-color: #1d4ed8; }
-.content table {
-  width: 100%;
-  border-collapse: collapse;
-  margin: 1.1rem 0;
-  font-size: 0.85rem;
-  border-radius: 10px;
-  overflow: hidden;
-  box-shadow: 0 1px 6px rgba(0,0,0,.05);
-  display: block;
+.table-wrap {
   overflow-x: auto;
+  margin: 1.1rem 0;
+  border-radius: 10px;
+  box-shadow: 0 1px 6px rgba(0,0,0,.05);
+  overflow-y: visible;
+}
+.content table {
+  /* width: max-content lets the table grow as wide as content needs (triggers
+     horizontal scroll on .table-wrap for many-column tables like the job list).
+     min-width: 100% ensures narrow tables still fill the container. */
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
 }
 .content thead { background: linear-gradient(90deg, #2563eb, #7c3aed); }
 .content th {
@@ -166,6 +171,7 @@ body {
   font-size: 0.83rem;
   text-transform: uppercase;
   letter-spacing: .04em;
+  white-space: nowrap;
 }
 .content td {
   padding: 10px 14px;
@@ -181,7 +187,7 @@ body {
   padding: 2px 7px;
   border-radius: 5px;
   font-size: 0.86em;
-  font-family: 'Consolas', monospace;
+  font-family: 'Consolas', 'Cascadia Code', 'Fira Code', ui-monospace, monospace;
 }
 .content blockquote {
   border-left: 4px solid var(--accent2);
@@ -220,19 +226,25 @@ body {
 """
 
 PIPELINE_STEPS = [
-    ("research_task", "Tìm việc (6+ nền tảng)", "Serper + link verify · Sonnet"),
-    ("analyze_task", "Phân tích CV", "Haiku"),
-    ("match_task", "Chấm điểm match", "Sonnet"),
-    ("improve_task", "Gợi ý tối ưu CV", "Haiku"),
-    ("report_task", "Báo cáo tổng hợp", "Haiku"),
+    ("profile", "Phân tích CV", "Haiku · cache theo CV hash"),
+    ("search", "Tìm việc (song song, 4+ nền tảng)", "Serper · query planner"),
+    ("verify_extract", "Xác minh link + trích xuất", "HTTP song song + Haiku"),
+    ("match", "Chấm điểm match", "Haiku · tính điểm bằng code"),
+    ("report", "Gợi ý CV + báo cáo", "Haiku + Jinja2 template"),
 ]
 
 
 def markdown_to_html_body(md: str) -> str:
-    return markdown.markdown(
+    html = markdown.markdown(
         md,
         extensions=["tables", "fenced_code", "nl2br", "sane_lists"],
     )
+    # Wrap every <table> in a scrollable container so wide tables don't overflow
+    # on narrow screens. `display: block` on <table> breaks table layout in some
+    # browsers; a wrapper div is the correct approach.
+    html = html.replace("<table>", '<div class="table-wrap"><table>')
+    html = html.replace("</table>", "</table></div>")
+    return html
 
 
 def build_report_html(
@@ -301,56 +313,49 @@ def save_report_html(
     return path
 
 
-def pipeline_status_from_outputs(
-    tasks_output: list[Any] | None, *, running: bool = False
-) -> list[tuple[str, str, str]]:
-    """Return (task_id, label, state) — pending | running | done."""
-    n = len(tasks_output) if tasks_output else 0
-    result: list[tuple[str, str, str]] = []
-    for i, (task_id, label, _) in enumerate(PIPELINE_STEPS):
-        if n >= len(PIPELINE_STEPS):
-            state = "done"
-        elif i < n:
-            state = "done"
-        elif i == n and running:
-            state = "running"
-        else:
-            state = "pending"
-        result.append((task_id, label, state))
-    return result
-
-
 def render_pipeline_html(steps: list[tuple[str, str, str]]) -> str:
-    """Small HTML snippet for Streamlit pipeline widget."""
+    """HTML fragment for the Streamlit pipeline sidebar widget.
+
+    Designed to be rendered with st.html() (inline in page context, not an iframe).
+    Uses scoped CSS — no body{} rules, no external font imports needed.
+    """
     icons = {"done": "✅", "running": "⏳", "pending": "○", "error": "❌"}
     rows = []
     for _tid, label, state in steps:
         icon = icons.get(state, "○")
-        cls = f"step step-{state}"
+        cls = f"pl-step pl-step-{state}"
         rows.append(
-            f'<div class="{cls}"><span class="icon">{icon}</span>'
-            f'<span class="label">{label}</span></div>'
+            f'<div class="{cls}"><span class="pl-icon">{icon}</span>'
+            f'<span class="pl-label">{label}</span></div>'
         )
-    return f"""
-<style>
-  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap');
-  body {{ margin:0; padding:4px 2px; background:transparent; }}
-  .pipeline {{ font-family:'Inter',system-ui,sans-serif; font-size:13px; }}
-  .step {{
-    display:flex; align-items:center; gap:10px;
-    padding:9px 12px; margin:4px 0;
-    border-radius:9px; border:1px solid #e2e8f0;
-    background:#f8fafc; color:#475569; font-weight:500;
+    return f"""<style>
+  .pl-wrap {{
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.4;
+    padding: 2px 0;
   }}
-  .step-done {{ border-color:#bbf7d0; background:#f0fdf4; color:#166534; }}
-  .step-running {{
+  .pl-step {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    margin: 4px 0;
+    border-radius: 9px;
+    border: 1px solid #e2e8f0;
+    background: #f8fafc;
+    color: #475569;
+    font-weight: 500;
+  }}
+  .pl-step-done  {{ border-color:#bbf7d0; background:#f0fdf4; color:#166534; }}
+  .pl-step-running {{
     border-color:#bfdbfe; background:#eff6ff; color:#1d4ed8;
-    animation:pulse 1.4s ease-in-out infinite;
+    animation: pl-pulse 1.4s ease-in-out infinite;
   }}
-  .step-pending {{ opacity:.52; color:#94a3b8; }}
-  .step-error {{ border-color:#fecaca; background:#fef2f2; color:#991b1b; }}
-  @keyframes pulse {{ 0%,100%{{opacity:1}} 50%{{opacity:.65}} }}
-  .icon {{ width:1.5em; font-size:1.1em; text-align:center; }}
+  .pl-step-pending {{ opacity:.5; color:#94a3b8; }}
+  .pl-step-error  {{ border-color:#fecaca; background:#fef2f2; color:#991b1b; }}
+  @keyframes pl-pulse {{ 0%,100%{{opacity:1}} 50%{{opacity:.6}} }}
+  .pl-icon  {{ width:1.4em; text-align:center; font-size:1.05em; }}
+  .pl-label {{ flex:1; }}
 </style>
-<div class="pipeline">{''.join(rows)}</div>
-"""
+<div class="pl-wrap">{''.join(rows)}</div>"""

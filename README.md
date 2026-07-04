@@ -1,21 +1,24 @@
 # AI Job Matcher Agent
 
-Multi-agent AI tự động tìm việc phù hợp với CV. Upload CV + chọn địa điểm → 5 agent phân tích, tìm việc, chấm điểm, gợi ý tối ưu CV, xuất báo cáo HTML.
+Pipeline AI tự động tìm việc phù hợp với CV. Upload CV + chọn địa điểm → phân tích CV, tìm việc song song, xác minh link, chấm điểm, gợi ý tối ưu CV, xuất báo cáo HTML.
 
-Xây dựng trên [CrewAI](https://crewai.com) + [Streamlit](https://streamlit.io).
+Kiến trúc: **code-orchestrated pipeline** — 1 agent (fallback) + các lệnh gọi Haiku trực tiếp + code thuần. Xây dựng trên [LiteLLM](https://litellm.ai) / [CrewAI](https://crewai.com) (fallback agent) + [Streamlit](https://streamlit.io).
 
 ---
 
 ## Tính năng
 
-- **5 agent tuần tự** — researcher, analyzer, matcher, improver, reporter
-- **Tự phân tích CV** — agent tự trích kỹ năng, tự đặt tên job category phù hợp với từng người
-- **Tìm kiếm 12+ job thực** — link xác minh HTTP trước khi đưa vào kết quả
-- **Đa địa điểm** — chọn bất kỳ thành phố/quốc gia; platform tìm kiếm tự điều chỉnh theo khu vực
-- **Kết quả chi tiết** — mức lương, đãi ngộ, kỹ năng bắt buộc, thử thách của từng role
+- **Pipeline 7 giai đoạn** — profile → search → verify → enrich → score → improve → report
+- **Tự phân tích CV** — 1 lệnh Haiku duy nhất trích skills matrix, cấp bậc, nhóm job title (cache theo CV hash + prompt version, TTL 30 ngày)
+- **Tìm kiếm song song** — query planner deterministic tạo site: queries, chạy Serper đồng thời
+- **Xác minh link bằng code** — HTTP song song, không tốn LLM; cache dead-link qua SQLite
+- **Trích xuất từ trang thật** — fetch trang job posting, Haiku trích salary / skills / challenges từ nội dung thật (không bịa từ snippet)
+- **Chấm điểm tin cậy** — LLM chỉ đưa sub-scores; công thức 0.40/0.35/0.25 và apply probability tính bằng code
+- **Báo cáo template** — Jinja2 render từ Pydantic models; link không bao giờ bị LLM chép sai
+- **Fallback agent** — Sonnet researcher chỉ chạy khi tìm được quá ít job
+- **Jobs store** — SQLite dedup giữa các lần chạy + cache link chết
 - **Parse CV thông minh** — PDF có text layer + OCR fallback (Tesseract) cho PDF ảnh/Canva
-- **Mix LLM theo giá** — Sonnet cho research + match; Haiku cho analyze + improve + report
-- **Báo cáo HTML** — xuất file `.html` đẹp, mở được trực tiếp trên trình duyệt
+- **Chi phí chính xác** — token đếm theo từng call + model thật (không còn ước lượng blended)
 - **Hỗ trợ proxy** — tương thích gwai.cloud (Anthropic-compatible)
 
 ---
@@ -26,38 +29,45 @@ Xây dựng trên [CrewAI](https://crewai.com) + [Streamlit](https://streamlit.i
 |---|---|---|
 | `cv_text` | Nội dung CV (parse từ PDF hoặc dán thủ công) | — |
 | `location` | Địa điểm tìm việc | `Ho Chi Minh City, Vietnam` |
+| `job_preferences` | Lương tối thiểu, work mode, loại công ty, từ khoá loại trừ | `No specific preferences` |
 
-Platform tìm kiếm được chọn tự động theo `location`:
+Platform tìm kiếm được chọn tự động theo `location` + domain của ứng viên:
 
 | Khu vực | Nền tảng |
 |---|---|
-| Vietnam | itviec.com · vietnamworks.com · topcv.vn · topdev.vn · glints.com · linkedin.com/jobs |
-| Singapore / SEA | linkedin.com/jobs · glints.com · jobstreet.com · indeed.com |
+| Vietnam | vietnamworks.com · topcv.vn · glints.com · linkedin.com/jobs · careerbuilder.vn (+ itviec/topdev cho tech) |
+| Singapore / SEA | linkedin.com/jobs · jobstreet.com · glints.com · mycareersfuture.gov.sg · indeed.com |
 | Australia / NZ | seek.com.au · linkedin.com/jobs · indeed.com.au |
-| Khác / Remote | linkedin.com/jobs · indeed.com · glassdoor.com · wellfound.com |
+| Khác / Remote | linkedin.com/jobs · indeed.com · glassdoor.com · remote.co |
 
 ---
 
 ## Pipeline
 
 ```
-CV text + location
+CV text + location + preferences
   │
   ▼
-[1] job_researcher  — tự trích skill từ CV → tạo search queries → verify link
-                      → JobList JSON (salary · benefits · required_skills · challenges)
+[1] profile   — 1 Haiku call: skills matrix · level · title groups · strengths/gaps
+  │             (cache theo CV hash + prompt version → lần sau $0)
+  ▼
+[2] search    — query planner (code) → Serper song song → dedup URL + dedup cross-run
   │
   ▼
-[2] cv_analyzer     — Skills Matrix · Experience Summary · Strengths & Gaps
+[3] verify    — HTTP HEAD/GET song song (code, 0 LLM) · trusted-domain theo hostname
+  │             · skip link chết đã cache
+  ▼
+[4] enrich    — fetch trang job song song → Haiku trích fields theo batch
+  │             (link gắn bằng code theo index — LLM không bao giờ chép URL)
+  ├── < 6 jobs? → [4b] fallback: Sonnet researcher agent tìm thêm URL
+  ▼
+[5] score     — Haiku đưa sub-scores (skill/role/preference) theo batch
+  │             → Match% = 0.40A + 0.35B + 0.25C tính bằng code
+  ▼
+[6] improve   — 1 Haiku call: rewritten bullets · missing skills · executive summary · action plan
   │
   ▼
-[3] job_matcher     — Match% + Apply Prob% (bảng markdown, sort theo điểm)
-  │
-  ▼
-[4] cv_improver     — rewritten_bullets · missing_skills · keywords · quick_wins (JSON)
-  │
-  ▼
-[5] final_reporter  — Báo cáo tổng hợp → outputs/report.md + outputs/report.html
+[7] report    — Jinja2 template (0 LLM) → outputs/report.md + outputs/report.html
 ```
 
 ---
@@ -67,28 +77,37 @@ CV text + location
 ```
 hunt_job/
 ├── src/hunt_job/
-│   ├── config/
-│   │   ├── agents.yaml          # Định nghĩa 5 agent
-│   │   └── tasks.yaml           # Định nghĩa 5 task (dùng {cv_text} và {location})
+│   ├── steps/
+│   │   ├── profile.py           # Stage 1 — CV profile (Haiku, cached)
+│   │   ├── search.py            # Stage 2 — query planner + Serper song song
+│   │   ├── verify.py            # Stage 3 — link check song song + trusted domains
+│   │   ├── enrich.py            # Stage 4 — fetch trang + trích fields (Haiku batch)
+│   │   ├── research_fallback.py # Stage 4b — Sonnet gap-filler agent (duy nhất)
+│   │   ├── match.py             # Stage 5 — sub-scores LLM, công thức bằng code
+│   │   ├── improve.py           # Stage 6 — gợi ý CV + prose báo cáo
+│   │   └── report.py            # Stage 7 — Jinja2 report (0 LLM)
 │   ├── tools/
-│   │   └── job_tools.py         # SerperDevTool + JobLinkCheckerTool
+│   │   └── job_tools.py         # Serper search tool (cho fallback agent)
 │   ├── utils/
+│   │   ├── llm_client.py        # LiteLLM helper: throttle proxy + usage tracking
+│   │   ├── cv_cache.py          # Cache versioned + TTL theo CV hash
+│   │   ├── jobs_store.py        # SQLite: dedup cross-run + dead-link cache
 │   │   ├── cv_parser.py         # Parse PDF: text layer + OCR fallback
 │   │   ├── cv_generator.py      # Tạo DOCX gợi ý CV (safe write qua temp file)
 │   │   ├── html_report.py       # Build báo cáo HTML + pipeline sidebar widget
-│   │   ├── pipeline_tracker.py  # Event listener → cập nhật trạng thái theo từng task
-│   │   ├── metrics.py           # Đếm token + chi phí → outputs/run_history.jsonl
+│   │   ├── pipeline_tracker.py  # Ghi trạng thái pipeline cho Streamlit
+│   │   ├── metrics.py           # Đếm token + chi phí CHÍNH XÁC theo từng call
 │   │   ├── proxy_client.py      # gwai User-Agent interceptor + throttle
 │   │   └── json_parse.py        # Strip ```json fences, validate Pydantic model
-│   ├── crew.py                  # @CrewBase · agents · tasks · before/after hooks
-│   ├── guardrails.py            # Validate JSON output + kiểm tra định dạng link
-│   ├── schemas.py               # JobList · JobItem · ImproveSuggestions (Pydantic)
+│   ├── pipeline.py              # Orchestrator: chạy 7 stage tuần tự
+│   ├── schemas.py               # CVProfile · JobItem · JobScore · MatchedJob · ImproveSuggestions
 │   └── main.py                  # Entry point CLI: run(cv_path, location)
 ├── streamlit_app.py             # UI chính
 ├── scripts/
 │   ├── benchmark.py             # Chạy N lần, xuất biểu đồ metrics
+│   ├── smoke_test.py            # Test offline (không gọi API): 40 checks
 │   └── html_to_cv_pdf.py        # Chuyển HTML CV → PDF (Playwright)
-├── outputs/                     # Kết quả chạy — gitignore
+├── outputs/                     # Kết quả chạy + jobs.db + cv_cache — gitignore
 ├── .env                         # API keys — gitignore
 └── .env.example                 # Template
 ```
@@ -143,8 +162,11 @@ SERPER_API_KEY=xxxxxxxxxxxx
 # Proxy gwai.cloud (bỏ comment khi dùng)
 # ANTHROPIC_BASE_URL=https://1gw.gwai.cloud
 # PROXY_MIN_REQUEST_INTERVAL=12
-# CREW_MAX_RPM=2
 # ANTHROPIC_MAX_RETRIES=6
+
+# Cache / store (tuỳ chọn)
+# CV_CACHE_TTL_DAYS=30
+# DEAD_LINK_TTL_DAYS=7
 
 # Tesseract (bỏ comment nếu không trên PATH)
 # TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
@@ -169,8 +191,12 @@ Mở `http://localhost:8501` → upload CV (PDF) hoặc dán text → nhập đ�
 
 ```bash
 uv run python -m hunt_job.main
-# hoặc
-crewai run
+```
+
+### Smoke test (offline, không tốn API)
+
+```bash
+uv run python scripts/smoke_test.py
 ```
 
 ### Benchmark
@@ -194,17 +220,21 @@ uv run python scripts/html_to_cv_pdf.py <file.html> outputs/cv.pdf
 | `outputs/report.html` | Báo cáo HTML đầy đủ |
 | `outputs/report.md` | Báo cáo markdown gốc |
 | `outputs/my_cv_updated.docx` | CV gợi ý sau tối ưu |
-| `outputs/run_history.jsonl` | Lịch sử token / chi phí |
+| `outputs/run_history.jsonl` | Lịch sử token / chi phí (chính xác theo model) |
+| `outputs/jobs.db` | SQLite: jobs đã thấy + link chết |
+| `outputs/cv_cache/` | Cache CV profile theo hash |
 
 ---
 
 ## Chi phí ước tính
 
-| Model | Task | Ước tính / run |
+| Model | Stage | Ước tính / run |
 |---|---|---|
-| Claude Sonnet | research + match | ~$0.04–0.08 |
-| Claude Haiku | analyze + improve + report | ~$0.01–0.02 |
-| **Tổng** | | **~$0.05–0.10** |
+| Claude Haiku | profile + enrich + score + improve | ~$0.005–0.015 |
+| Claude Sonnet | fallback researcher (chỉ khi thiếu job) | $0 hoặc ~$0.02–0.04 |
+| **Tổng** | | **~$0.01–0.05** (CV cache hit còn rẻ hơn) |
+
+So với kiến trúc 5-agent cũ (~$0.05–0.10/run): link verification và report không còn tốn LLM, Sonnet chỉ chạy khi cần.
 
 ---
 
@@ -212,15 +242,16 @@ uv run python scripts/html_to_cv_pdf.py <file.html> outputs/cv.pdf
 
 | Lỗi | Cách xử lý |
 |---|---|
-| 429 rate limit | Tăng `PROXY_MIN_REQUEST_INTERVAL=15`, giảm `CREW_MAX_RPM=1` |
+| 429 rate limit | Tăng `PROXY_MIN_REQUEST_INTERVAL=15` |
 | 402 billing | Nạp credit trên dashboard gwai |
-| 403 blocked | Interceptor đã tự xử lý — không cần sửa |
+| 403 blocked | User-Agent đã tự xử lý — không cần sửa |
 
 ---
 
 ## Tuỳ chỉnh
 
-Chỉ cần sửa YAML — không cần chạm vào Python:
-
-- `src/hunt_job/config/agents.yaml` — vai trò, mục tiêu, hành vi từng agent
-- `src/hunt_job/config/tasks.yaml` — mô tả task, định dạng output, context dependencies
+- `src/hunt_job/steps/search.py` — thêm/bớt job board, khu vực, số query
+- `src/hunt_job/steps/verify.py` — danh sách trusted domains
+- `src/hunt_job/steps/match.py` — trọng số chấm điểm (0.40 / 0.35 / 0.25)
+- `src/hunt_job/steps/report.py` — template báo cáo (Jinja2)
+- Prompt các stage nằm ngay đầu mỗi file trong `steps/` — đổi prompt nhớ tăng `*_PROMPT_VERSION` để invalidate cache

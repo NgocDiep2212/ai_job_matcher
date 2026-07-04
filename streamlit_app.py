@@ -1,20 +1,26 @@
-"""Streamlit dashboard — Job Matcher crew with live pipeline + HTML report."""
+"""Streamlit dashboard — Job Matcher pipeline with live progress + HTML report."""
+import base64
+import logging
 import os
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
 
+# Must run before any library imports to take effect.
+logging.getLogger("pdfminer").setLevel(logging.ERROR)
+logging.getLogger("LiteLLM").setLevel(logging.ERROR)
+logging.getLogger("litellm").setLevel(logging.ERROR)
+
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 
-from src.hunt_job.crew import JobMatcherCrew
+from src.hunt_job.pipeline import run_pipeline, get_crew_logs, clear_crew_logs
 from src.hunt_job.utils.cv_generator import generate_updated_cv
 from src.hunt_job.utils.cv_parser import parse_cv, validate_cv_text
 from src.hunt_job.utils.html_report import (
     PIPELINE_STEPS,
     build_report_html,
-    pipeline_status_from_outputs,
     render_pipeline_html,
     save_report_html,
 )
@@ -22,10 +28,9 @@ from src.hunt_job.utils.metrics import (
     DEFAULT_HISTORY_PATH,
     load_history,
     log_run,
-    summarize_run,
+    summarize_usages,
 )
 from src.hunt_job.utils.pipeline_tracker import (
-    PipelineProgressListener,
     read_pipeline_status,
     status_to_step_tuples,
     write_pipeline_status,
@@ -34,6 +39,24 @@ from src.hunt_job.utils.pipeline_tracker import (
 SMART_MODEL = os.getenv("MODEL", "anthropic/claude-sonnet-4-6")
 CHEAP_MODEL = os.getenv("MODEL_CHEAP", "anthropic/claude-haiku-4-5")
 REPORT_HTML_PATH = "outputs/report.html"
+
+# Original stdout before Streamlit may intercept it — used to force terminal output.
+_TERMINAL = sys.__stdout__
+
+
+def _tprint(*args) -> None:
+    """Print directly to the terminal, bypassing any Streamlit stdout capture."""
+    _TERMINAL.write(" ".join(str(a) for a in args) + "\n")
+    _TERMINAL.flush()
+
+
+def _html_iframe(html: str, height: int) -> None:
+    """Render an HTML string in an isolated iframe using a base64 data URI.
+
+    st.iframe() requires a URL (not raw HTML), so we encode the content.
+    """
+    encoded = base64.b64encode(html.encode("utf-8")).decode("ascii")
+    st.iframe(f"data:text/html;base64,{encoded}", height=height)
 
 APP_CSS = """
 <style>
@@ -182,18 +205,9 @@ APP_CSS = """
 
 
 def _format_api_error(exc: BaseException) -> str | None:
-    text = str(exc)
-    if "402" in text or "billing_error" in text or "usage limit reached" in text:
-        return (
-            "**Hết quota / credit trên proxy gwai** (402). "
-            "Nạp credit trên dashboard nhà cung cấp, đợi reset, rồi chạy lại."
-        )
-    if "RateLimit" in type(exc).__name__ or "429" in text:
-        return (
-            "Proxy gwai rate-limit (429). Đợi **30–60 giây**, "
-            "tăng `PROXY_MIN_REQUEST_INTERVAL` trong `.env` nếu cần."
-        )
-    return None
+    from src.hunt_job.utils.api_errors import format_api_error
+
+    return format_api_error(exc)
 
 
 def _init_session() -> None:
@@ -206,6 +220,7 @@ def _init_session() -> None:
         "docx_path": None,
         "crew_job": None,
         "crew_error": None,
+        "crew_logs": [],
         "location": "Ho Chi Minh City, Vietnam",
         "job_preferences": "",
     }
@@ -217,11 +232,12 @@ def _init_session() -> None:
 def _render_pipeline_sidebar() -> None:
     st.markdown("#### Trạng thái pipeline")
     steps = st.session_state.pipeline_steps
-    components.html(render_pipeline_html(steps), height=300, scrolling=False)
+    # st.html() renders inline in the page context (no sandbox, no FOUC, fonts inherited)
+    st.html(render_pipeline_html(steps))
     if st.session_state.run_complete:
         st.success("Hoàn thành")
     elif st.session_state.crew_job:
-        st.info("Đang chạy crew…")
+        st.info("Đang chạy pipeline…")
     elif any(s[2] == "running" for s in steps):
         st.info("Đang xử lý…")
     else:
@@ -243,7 +259,7 @@ def _render_native_pipeline(steps: list[tuple[str, str, str]], container) -> Non
 
 
 def _run_crew_job(job: dict) -> None:
-    """Execute crew; update pipeline UI via event listener (same thread)."""
+    """Execute the pipeline; update UI via per-stage callback (same thread)."""
     cv_text = job["cv_text"]
     location = job.get("location", "Ho Chi Minh City, Vietnam")
     job_preferences = job.get("job_preferences") or "No specific preferences"
@@ -263,9 +279,10 @@ def _run_crew_job(job: dict) -> None:
             ph.info(f"○ {label} — chờ")
             step_placeholders.append(ph)
 
-    progress = st.progress(0, text="Khởi động crew…")
+    progress = st.progress(0, text="Khởi động pipeline…")
 
     def on_step(completed: int, _label: str) -> None:
+        write_pipeline_status(completed, running=completed < len(PIPELINE_STEPS))
         for i, (_, lab, _) in enumerate(PIPELINE_STEPS):
             if i < completed:
                 step_placeholders[i].success(f"✅ {lab}")
@@ -277,20 +294,24 @@ def _run_crew_job(job: dict) -> None:
             text=f"Hoàn thành {completed}/{len(PIPELINE_STEPS)} bước",
         )
 
-    listener = PipelineProgressListener(on_step=on_step)
-
-    with st.status("Crew đang chạy (5 agents tuần tự)…", expanded=True) as status:
+    with st.status("Pipeline đang chạy…", expanded=True) as status:
         start = time.perf_counter()
+        # Restore original terminal stdout so pipeline logs appear in the terminal.
+        # Streamlit may redirect sys.stdout to its own buffer inside st.status() context.
+        _captured_stdout = sys.stdout
+        sys.stdout = _TERMINAL
         try:
-            _ = listener  # keep reference for event bus
-            result = JobMatcherCrew().crew().kickoff(
-                inputs={
-                    "cv_text": cv_text,
-                    "location": location,
-                    "job_preferences": job_preferences,
-                }
+            clear_crew_logs()
+            _tprint("=== [JobMatcher] pipeline starting ===")
+            result = run_pipeline(
+                cv_text,
+                location=location,
+                job_preferences=job_preferences,
+                on_step=on_step,
             )
+            _tprint("=== [JobMatcher] pipeline completed ===")
         except Exception as e:
+            sys.stdout = _captured_stdout
             msg = _format_api_error(e)
             st.session_state.crew_error = str(e)
             data = read_pipeline_status()
@@ -301,8 +322,10 @@ def _run_crew_job(job: dict) -> None:
             st.session_state.pipeline_steps = status_to_step_tuples(read_pipeline_status())
             if msg:
                 st.error(msg)
-            status.update(label="Lỗi", state="error")
+            status.update(label="Lỗi", state="error", description=msg)
             raise
+        finally:
+            sys.stdout = _captured_stdout
         elapsed = time.perf_counter() - start
         status.update(label="Hoàn thành!", state="complete")
 
@@ -310,26 +333,19 @@ def _run_crew_job(job: dict) -> None:
         step_placeholders[i].success(f"✅ {label}")
     progress.progress(1.0, text="Đã xong tất cả bước")
 
-    tasks_out = getattr(result, "tasks_output", []) or []
     write_pipeline_status(len(PIPELINE_STEPS), running=False)
-    st.session_state.pipeline_steps = pipeline_status_from_outputs(tasks_out)
+    st.session_state.pipeline_steps = status_to_step_tuples(read_pipeline_status())
 
-    metrics = summarize_run(
-        result.token_usage,
+    metrics = summarize_usages(
+        result.usages,
         elapsed_seconds=elapsed,
         smart_model=SMART_MODEL,
         cheap_model=CHEAP_MODEL,
-        smart_fraction=0.5,
         label=run_label,
     )
     log_run(metrics)
 
-    report_md = result.raw
-    try:
-        with open("outputs/report.md", encoding="utf-8") as f:
-            report_md = f.read()
-    except OSError:
-        pass
+    report_md = result.report_md
 
     metrics_dict = asdict(metrics)
     html_path = save_report_html(report_md, REPORT_HTML_PATH, metrics=metrics_dict)
@@ -340,6 +356,7 @@ def _run_crew_job(job: dict) -> None:
     st.session_state.report_html = report_html
     st.session_state.metrics_dict = metrics_dict
     st.session_state.crew_error = None
+    st.session_state.crew_logs = get_crew_logs()
 
     if cv_path and os.path.exists(cv_path):
         try:
@@ -348,7 +365,12 @@ def _run_crew_job(job: dict) -> None:
             pass
 
     try:
-        docx_path = generate_updated_cv(cv_text, report_md, "outputs/my_cv_updated.docx")
+        # Pass the structured improvements JSON directly (the template report
+        # no longer embeds raw JSON for cv_generator to fish out).
+        suggestions_json = (
+            result.improvements.model_dump_json() if result.improvements else report_md
+        )
+        docx_path = generate_updated_cv(cv_text, suggestions_json, "outputs/my_cv_updated.docx")
         st.session_state.docx_path = str(docx_path)
     except PermissionError:
         st.session_state.docx_path = None
@@ -402,7 +424,7 @@ with st.sidebar:
 
 st.markdown(
     '<div class="hero"><h1>🔥 AI Job Matcher Agent</h1>'
-    "<p>CrewAI · 5 agents · Tự phân tích kỹ năng từ CV · Tìm 12+ job phù hợp · "
+    "<p>Pipeline 5 bước · 1 agent + Haiku trực tiếp · Tự phân tích kỹ năng từ CV · Tìm 12+ job phù hợp · "
     "Lương / Đãi ngộ / Thử thách / Kỹ năng bắt buộc · Link đã xác minh</p></div>",
     unsafe_allow_html=True,
 )
@@ -504,7 +526,7 @@ with col_run:
     run_label = (
         uploaded_file.name if uploaded_file else ("cv-paste" if cv_paste else "run")
     )
-    proxy_note = " ~3–6 phút qua proxy" if os.getenv("ANTHROPIC_BASE_URL") else " ~1–3 phút"
+    proxy_note = " ~1–3 phút qua proxy" if os.getenv("ANTHROPIC_BASE_URL") else " ~30–90 giây"
     run_clicked = st.button(
         "🔥 Chạy AI Agent",
         disabled=not ok or bool(st.session_state.crew_job),
@@ -546,20 +568,28 @@ if st.session_state.run_complete and st.session_state.report_html:
     c3.metric("Chi phí ước tính", f"${m.get('cost_blended_usd', 0):.4f}")
     c4.metric("Thời gian", f"{m.get('elapsed_seconds', 0):.1f}s")
 
-    tab_html, tab_md = st.tabs(["📋 Báo cáo HTML", "📝 Markdown"])
+    _html_iframe(st.session_state.report_html, height=760)
+    col_dl1, col_dl2 = st.columns(2)
+    col_dl1.download_button(
+        "📥 Tải report.html",
+        st.session_state.report_html,
+        file_name="job_match_report.html",
+        mime="text/html",
+        use_container_width=True,
+    )
+    col_dl2.download_button(
+        "📝 Tải raw markdown",
+        st.session_state.report_md or "",
+        file_name="job_match_report.md",
+        mime="text/markdown",
+        use_container_width=True,
+    )
 
-    with tab_html:
-        components.html(st.session_state.report_html, height=760, scrolling=True)
-        st.download_button(
-            "📥 Tải report.html",
-            st.session_state.report_html,
-            file_name="job_match_report.html",
-            mime="text/html",
-            use_container_width=True,
-        )
-
-    with tab_md:
-        st.markdown(st.session_state.report_md)
+    # ── In-app log viewer ──────────────────────────────────────────────────
+    crew_logs = st.session_state.get("crew_logs", [])
+    if crew_logs:
+        with st.expander(f"📋 Agent logs ({len(crew_logs)} lines)", expanded=False):
+            st.code("\n".join(crew_logs), language=None)
 
     docx_path = st.session_state.docx_path
     if docx_path and Path(docx_path).is_file():
@@ -578,7 +608,7 @@ st.divider()
 st.subheader("📈 Lịch sử chạy")
 history = load_history(DEFAULT_HISTORY_PATH)
 if not history:
-    st.info("Chưa có lịch sử — chạy crew ít nhất một lần.")
+    st.info("Chưa có lịch sử — chạy pipeline ít nhất một lần.")
 else:
     df = pd.DataFrame(history)
     df["run"] = range(1, len(df) + 1)

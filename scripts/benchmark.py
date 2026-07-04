@@ -29,9 +29,10 @@ import matplotlib.pyplot as plt
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from hunt_job.crew import JobMatcherCrew  # noqa: E402
+from hunt_job.pipeline import run_pipeline  # noqa: E402
+from hunt_job.utils.api_errors import QuotaExceededError, format_api_error  # noqa: E402
 from hunt_job.utils.cv_parser import parse_cv  # noqa: E402
-from hunt_job.utils.metrics import RunMetrics, log_run, summarize_run  # noqa: E402
+from hunt_job.utils.metrics import RunMetrics, log_run, summarize_usages  # noqa: E402
 
 SMART_MODEL = os.getenv("MODEL", "anthropic/claude-sonnet-4-6")
 CHEAP_MODEL = os.getenv("MODEL_CHEAP", "anthropic/claude-haiku-4-5")
@@ -43,17 +44,40 @@ SAMPLE_CV = (
     "cut manual work by 60%. MSc Computer Science."
 )
 
+# Prefer a real CV so profile cache hits and benchmark measures search/match only.
+_DEFAULT_CV_CANDIDATES = (
+    "CV_TrinhThiNgocDiep_Vi.txt",
+    "outputs/CV_TrinhThiNgocDiep_Vi.pdf",
+    "CV_TrinhThiNgocDiep_Vi.pdf",
+)
+
+
+def _resolve_cv_text(cv_path: str | None) -> str:
+    if cv_path and os.path.exists(cv_path):
+        if cv_path.lower().endswith(".txt"):
+            with open(cv_path, encoding="utf-8") as f:
+                return f.read().strip()
+        return parse_cv(cv_path)
+    for candidate in _DEFAULT_CV_CANDIDATES:
+        if os.path.exists(candidate):
+            print(f"[benchmark] using CV: {candidate}")
+            if candidate.lower().endswith(".txt"):
+                with open(candidate, encoding="utf-8") as f:
+                    return f.read().strip()
+            return parse_cv(candidate)
+    print("[benchmark] no local CV found — using short SAMPLE_CV (profile cache miss each run)")
+    return SAMPLE_CV
+
 
 def run_once(cv_text: str, label: str) -> RunMetrics:
     start = time.perf_counter()
-    result = JobMatcherCrew().crew().kickoff(inputs={"cv_text": cv_text})
+    result = run_pipeline(cv_text)
     elapsed = time.perf_counter() - start
-    metrics = summarize_run(
-        result.token_usage,
+    metrics = summarize_usages(
+        result.usages,
         elapsed_seconds=elapsed,
         smart_model=SMART_MODEL,
         cheap_model=CHEAP_MODEL,
-        smart_fraction=0.5,
         label=label,
     )
     log_run(metrics)
@@ -134,17 +158,33 @@ def main() -> None:
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    cv_text = parse_cv(args.cv) if args.cv and os.path.exists(args.cv) else SAMPLE_CV
+    cv_text = _resolve_cv_text(args.cv)
+    if os.getenv("ANTHROPIC_BASE_URL"):
+        print(
+            "[benchmark] WARNING: proxy detected — each full run costs API credit. "
+            f"Planning {args.runs} run(s). Use --runs 1 to save quota."
+        )
 
     runs: list[RunMetrics] = []
     for i in range(1, args.runs + 1):
         print(f"=== Run {i}/{args.runs} ===")
-        m = run_once(cv_text, label=f"benchmark_{i}")
+        try:
+            m = run_once(cv_text, label=f"benchmark_{i}")
+        except QuotaExceededError as exc:
+            print("\n=== QUOTA EXCEEDED — stopping benchmark ===")
+            print(format_api_error(exc) or str(exc))
+            if runs:
+                print(f"(completed {len(runs)} run(s) before quota hit)")
+            sys.exit(2)
         runs.append(m)
         print(
             f"  tokens={m.total_tokens:,} cost~${m.cost_blended_usd:.4f} "
             f"time={m.elapsed_seconds:.1f}s"
         )
+
+    if not runs:
+        print("No runs completed.")
+        sys.exit(1)
 
     costs = [r.cost_blended_usd for r in runs]
     tokens = [r.total_tokens for r in runs]

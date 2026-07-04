@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import re
 import shutil
 from typing import Tuple
 
 import pdfplumber
+
+# pdfminer logs a harmless WARNING for PDFs whose embedded fonts lack a FontBBox
+# entry in the font descriptor. This is purely cosmetic — text extraction still
+# works correctly. Suppress it to keep the console clean.
+logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
 MIN_CV_ALNUM_CHARS = 150
 
