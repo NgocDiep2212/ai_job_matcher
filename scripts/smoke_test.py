@@ -42,7 +42,7 @@ check("prob capped at 95", p2 == 95)
 score3 = JobScore(index=0, skill_overlap=50, role_fit=50, preference_alignment=50,
                   hard_skill_gaps=2, soft_mismatches=1)
 m3, p3 = compute_match(score3)
-check("hard gaps reduce prob (50-25-5=20)", m3 == 50 and p3 == 20)
+check("hard gaps reduce prob (50-20-5=25)", m3 == 50 and p3 == 25)
 
 score4 = JobScore(index=0, skill_overlap=0, role_fit=0, preference_alignment=0,
                   hard_skill_gaps=5)
@@ -66,12 +66,73 @@ check("planner: tech boards added", any("itviec" in q or "topdev" in q or "wellf
 check("planner: no duplicate queries", len(set(queries)) == len(queries))
 platforms_used = {q.split()[0] for q in queries}
 check("planner: >=4 distinct platforms", len(platforms_used) >= 4)
+
+# itviec/topdev queries must use unquoted short keywords (not long quoted titles)
+itviec_queries = [q for q in queries if "itviec" in q or "topdev" in q]
+check("planner: itviec uses keyword mode (no quotes)", all('"' not in q for q in itviec_queries))
+
+# wellfound/vietnamworks use exact quoted titles
+quoted_queries = [q for q in queries if "vietnamworks" in q or "wellfound" in q]
+check("planner: vietnamworks uses quoted title", any('"' in q for q in quoted_queries))
+
 check("region: singapore", _detect_region("Singapore") == "singapore")
 check("region: global fallback", _detect_region("Berlin, Germany") == "global")
+
+# _title_keywords strips generic suffixes
+from hunt_job.steps.search import _title_keywords
+check("keywords: strips 'Engineer'", "engineer" not in _title_keywords("AI Automation Engineer").lower())
+check("keywords: keeps 'AI Automation'", "AI Automation" in _title_keywords("AI Automation Engineer"))
+check("keywords: LLM Application", _title_keywords("LLM Application Engineer") == "LLM Application")
 
 mk_profile = CVProfile(domain="Digital Marketing", title_groups=["SEO Specialist"])
 mk_queries = plan_queries(mk_profile, "Hanoi, Vietnam")
 check("planner: non-tech skips itviec", not any("itviec" in q for q in mk_queries))
+
+# ── title_relevance: seniority penalties ──────────────────────────────────────
+from hunt_job.steps.search import title_relevance
+
+junior_profile = CVProfile(
+    domain="AI Engineering", experience_level="junior",
+    title_groups=["AI Engineer"],
+    skills={"AI": ["Python", "LLM APIs"]},
+)
+mid_profile = CVProfile(
+    domain="AI Engineering", experience_level="mid",
+    title_groups=["AI Engineer"],
+    skills={"AI": ["Python", "LLM APIs"]},
+)
+
+score_regular = title_relevance("AI Engineer at Acme", junior_profile)
+score_senior = title_relevance("Senior AI Engineer at Acme", junior_profile)
+score_intern = title_relevance("AI Engineer Intern at Acme", mid_profile)
+score_fresher = title_relevance("AI Automation Engineer Fresher Junior", mid_profile)
+
+check("relevance: over-senior penalized for junior", score_senior < score_regular)
+check("relevance: intern penalized for mid", score_intern < score_regular)
+check("relevance: fresher penalized for mid", score_fresher < score_regular)
+
+# ── report: skill frequency uses LLM-judged matched_skills (not string alias) ──
+from hunt_job.steps.report import _skill_frequency_rows
+from hunt_job.schemas import JobItem as _JobItem, MatchedJob as _MatchedJob
+
+skill_test_jobs = [
+    _MatchedJob(
+        job=_JobItem(title="A", company="X", required_skills=["LLM", "Prompt Engineering", "Automation"]),
+        matched_skills=["LLM", "Prompt Engineering", "Automation"],  # LLM judged candidate has these via "LLM APIs"/"n8n" etc.
+    ),
+    _MatchedJob(
+        job=_JobItem(title="B", company="Y", required_skills=["LLM", "Kubernetes"]),
+        matched_skills=["LLM"],  # Kubernetes correctly judged as a real gap
+    ),
+]
+skill_rows_test = {row[0]: row[2] for row in _skill_frequency_rows(skill_test_jobs)}
+check("skills: LLM matched via LLM judgment", skill_rows_test["LLM"] is True)
+check("skills: Prompt Engineering matched via LLM judgment", skill_rows_test["Prompt Engineering"] is True)
+check("skills: Automation matched via LLM judgment", skill_rows_test["Automation"] is True)
+check("skills: Kubernetes correctly flagged as gap", skill_rows_test["Kubernetes"] is False)
+
+# LLM inventing a skill outside required_skills must be dropped by score_jobs' guard,
+# not surfaced here — verified separately via the match.py filtering logic below.
 
 # ── report: template render with data ─────────────────────────────────────────
 from hunt_job.schemas import ImproveSuggestions, JobItem, MatchedJob, RewrittenBullet
@@ -89,6 +150,7 @@ matched = [
         ),
         match_score=85, apply_probability=80,
         match_reason="Strong skill overlap", top_missing_skill="Kubernetes",
+        matched_skills=["Python", "LangChain"],
     ),
     MatchedJob(
         job=JobItem(
@@ -98,6 +160,7 @@ matched = [
         ),
         match_score=70, apply_probability=60,
         match_reason="Good fit", top_missing_skill="None",
+        matched_skills=["Python", "FastAPI"],
     ),
 ]
 improvements = ImproveSuggestions(
@@ -150,8 +213,15 @@ with tempfile.TemporaryDirectory() as tmp:
     check("cache: miss other hash", cv_cache.load_cache("profile", "beef", version="v1") is None)
     check("cache: ttl=0 disables expiry", cv_cache.load_cache("profile", h, version="v1", ttl_days=0) == {"domain": "X"})
 
-# ── enrich: date sorting ──────────────────────────────────────────────────────
-from hunt_job.steps.enrich import sort_jobs_newest_first
+# ── enrich: date sorting + is_open_posting overrides ──────────────────────────
+from hunt_job.schemas import EnrichedJobEntry, JobItem
+from hunt_job.steps.enrich import (
+    is_soft_blocked_page,
+    should_keep_as_open,
+    sort_jobs_newest_first,
+)
+from hunt_job.steps.search import SearchCandidate
+from hunt_job.tools.job_tools import FALLBACK_SEARCH_TOOLS
 
 jobs = [
     JobItem(title="old", company="c", posted_date="2026-05-01"),
@@ -161,6 +231,47 @@ jobs = [
 ordered = sort_jobs_newest_first(jobs)
 check("sort: newest first", ordered[0].title == "new")
 check("sort: undated last", ordered[-1].title == "nodate")
+
+check("soft-block: empty page", is_soft_blocked_page(""))
+check("soft-block: login wall", is_soft_blocked_page("Please sign in to continue Join now"))
+check("soft-block: real JD body", not is_soft_blocked_page(
+    "We are hiring an AI Automation Engineer. Responsibilities include building "
+    "RAG pipelines, integrating CRM systems, and maintaining n8n workflows. "
+    "Requirements: Python, APIs, 2+ years experience. Apply now."
+))
+
+login_cand = SearchCandidate(
+    url="https://linkedin.com/jobs/view/1",
+    title="AI Automation Engineer",
+    snippet="Build RAG pipelines with Python",
+    page_text="Sign in to view this job Join now Create an account",
+)
+closed_cand = SearchCandidate(
+    url="https://example.com/job/2",
+    title="Old role",
+    snippet="This job is no longer available",
+    page_text="This job is no longer available",
+)
+real_cand = SearchCandidate(
+    url="https://itviec.com/job/3",
+    title="Integration Engineer",
+    snippet="Python APIs",
+    page_text=(
+        "Integration Engineer at Acme. Responsibilities: build APIs. "
+        "Requirements: Python, REST. Apply today."
+    ),
+)
+llm_closed = EnrichedJobEntry(index=0, title="AI Automation Engineer", is_open_posting=False)
+llm_open = EnrichedJobEntry(index=0, title="Integration Engineer", is_open_posting=True)
+
+check("keep: login wall override", should_keep_as_open(llm_closed, login_cand))
+check("drop: clearly closed", not should_keep_as_open(llm_closed, closed_cand))
+check("keep: real open page", should_keep_as_open(llm_open, real_cand))
+check("drop: llm closed on real page", not should_keep_as_open(llm_closed, real_cand))
+
+tool_names = {t.name for t in FALLBACK_SEARCH_TOOLS}
+check("fallback tools include web_search", "web_search" in tool_names)
+check("fallback tools include job_search", "job_search" in tool_names)
 
 print()
 if failures:

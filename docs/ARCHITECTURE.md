@@ -177,7 +177,7 @@ flowchart TD
 ```
 
 - One cheap LLM call produces domain, experience level, **title_groups**, skills, strengths, gaps.
-- Cached under `outputs/cv_cache/profile_<hash>.json` with `PROFILE_PROMPT_VERSION` (currently `v2`).
+- Cached under `outputs/cv_cache/profile_<hash>.json` with `PROFILE_PROMPT_VERSION` (currently `v3`).
 - Changing the prompt version invalidates old caches automatically.
 - **title_groups[0]** is the primary target title (e.g. `AI Automation Engineer`). Secondary titles must be close lateral moves, not broad umbrellas like bare `Backend Developer`.
 
@@ -381,7 +381,7 @@ A past failure mode: CV = **AI Automation Engineer**, report = Java/Golang Backe
 
 | Control | Where | Effect |
 |---|---|---|
-| Primary title in profile | `profile.py` v2 prompt | `title_groups[0]` = real target |
+| Primary title in profile | `profile.py` v3 prompt | `title_groups[0]` = real target |
 | Primary-heavy queries | `search._next_title` | ~2/3 searches use primary title |
 | Title relevance rank | `search.rank_by_title_relevance` | Enrich AI-like titles first |
 | Seniority penalty | same | Juniors deprioritize Principal/Staff |

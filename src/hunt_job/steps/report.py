@@ -23,7 +23,7 @@ _TEMPLATE = Template("""\
 | Rank | Job Title | Company | Category | Match% | Prob% | Salary | Benefits | Apply Link | Status |
 |---|---|---|---|---|---|---|---|---|---|
 {% for m in matched -%}
-| {{ loop.index }} | {{ m.job.title | e }} | {{ m.job.company | e }} | {{ m.job.job_category | e }} | {{ m.match_score }} | {{ m.apply_probability }} | {{ m.job.salary or "Negotiable" }} | {{ m.job.benefits or "—" }} | [Apply ↗]({{ m.job.link }}) | {{ "✅ Verified" if m.job.link_verified else "⚠️ Unverified" }} |
+| {{ loop.index }} | {{ m.job.title | e }} | {{ m.job.company | e }} | {{ m.job.job_category | e }} | {{ m.match_score }} | {{ m.apply_probability }} | {{ m.job.salary or "—" }} | {{ m.job.benefits or "—" }} | [Apply ↗]({{ m.job.link }}) | {{ "✅ Verified" if m.job.link_verified else "⚠️ Unverified" }} |
 {% endfor %}
 
 ## Match Details
@@ -78,24 +78,35 @@ _TEMPLATE = Template("""\
 
 
 def _skill_frequency_rows(
-    matched: list[MatchedJob], profile: CVProfile
+    matched: list[MatchedJob],
 ) -> list[tuple[str, int, bool]]:
+    """Aggregate required-skill frequency across matched jobs.
+
+    "Candidate Has?" reuses the per-job `matched_skills` already judged by the
+    match-scoring LLM (same semantic judgment that produces skill_overlap /
+    top_missing_skill) instead of re-guessing with string matching in code —
+    this keeps the report internally consistent and avoids maintaining a
+    hand-written skill-alias table that can never cover every domain.
+    """
     counter: Counter[str] = Counter()
     canonical: dict[str, str] = {}
+    has_flags: dict[str, bool] = {}
     for m in matched:
+        matched_lower = {s.strip().lower() for s in m.matched_skills}
         for skill in m.job.required_skills:
             key = skill.strip().lower()
-            if key:
-                counter[key] += 1
-                canonical.setdefault(key, skill.strip())
+            if not key:
+                continue
+            counter[key] += 1
+            canonical.setdefault(key, skill.strip())
+            if key in matched_lower:
+                has_flags[key] = True
+            else:
+                has_flags.setdefault(key, False)
 
-    candidate_skills = {s.strip().lower() for s in profile.skills_flat()}
     rows = []
     for key, count in counter.most_common(15):
-        has = key in candidate_skills or any(
-            key in cs or cs in key for cs in candidate_skills
-        )
-        rows.append((canonical[key], count, has))
+        rows.append((canonical[key], count, has_flags.get(key, False)))
     return rows
 
 
@@ -138,7 +149,7 @@ def build_report(
         summary=improvements.executive_summary
         or f"Candidate profile: {profile.domain}, {profile.experience_level}.",
         matched=matched,
-        skill_rows=_skill_frequency_rows(matched, profile),
+        skill_rows=_skill_frequency_rows(matched),
         challenges_by_category=_challenges_by_category(matched),
         improvements=improvements,
         action_plan=action_plan,

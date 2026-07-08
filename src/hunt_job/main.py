@@ -21,7 +21,7 @@ def run(
         if not ok:
             raise ValueError(msg)
     else:
-        cv_text = "CV text sẽ được truyền từ Streamlit hoặc input"
+        cv_text = "CV text will be provided from Streamlit or CLI input"
 
     start = time.perf_counter()
     result = run_pipeline(cv_text, location=location, job_preferences=job_preferences)

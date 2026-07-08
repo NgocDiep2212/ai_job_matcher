@@ -22,6 +22,7 @@ load_dotenv()
 import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
 
 from hunt_job.schemas import CVProfile, ImproveSuggestions, JobItem, MatchedJob
@@ -32,8 +33,8 @@ from hunt_job.utils.llm_client import LLMUsage
 from hunt_job.utils.pipeline_tracker import PIPELINE_STAGE_COUNT, write_pipeline_status
 
 TARGET_JOBS = 10
-MIN_JOBS_BEFORE_FALLBACK = 8
-MAX_CANDIDATES_TO_ENRICH = 40
+MIN_JOBS_BEFORE_FALLBACK = 7
+MAX_CANDIDATES_TO_ENRICH = 50
 
 
 @dataclass
@@ -51,21 +52,17 @@ class PipelineResult:
         return self.report_md
 
 
-# ── In-memory log buffer (readable by streamlit_app after the run) ─────────────
-_pipeline_logs: list[str] = []
+# ── Dev log file (outputs/ is gitignored) ─────────────────────────────────────
+PIPELINE_LOG_PATH = Path("outputs/pipeline.log")
 _t0 = time.monotonic()
 
 
-def get_crew_logs() -> list[str]:
-    """Return a copy of all log lines accumulated since last clear."""
-    return list(_pipeline_logs)
-
-
-def clear_crew_logs() -> None:
-    """Reset log buffer — call before each run."""
-    _pipeline_logs.clear()
+def _reset_pipeline_log() -> None:
+    """Truncate the log file at the start of each run."""
     global _t0
     _t0 = time.monotonic()
+    PIPELINE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PIPELINE_LOG_PATH.write_text("", encoding="utf-8")
 
 
 def _tlog(msg: str) -> None:
@@ -73,7 +70,11 @@ def _tlog(msg: str) -> None:
     line = f"[{elapsed:6.1f}s] {msg}"
     sys.__stdout__.write(line + "\n")
     sys.__stdout__.flush()
-    _pipeline_logs.append(line)
+    try:
+        with PIPELINE_LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
 
 
 def _default_on_step(stage: int, label: str) -> None:
@@ -87,13 +88,14 @@ def run_pipeline(
     on_step: Callable[[int, str], None] | None = None,
 ) -> PipelineResult:
     """Run the full pipeline. Raises ValueError for an invalid CV."""
+    _reset_pipeline_log()
     start = time.perf_counter()
     result = PipelineResult()
     notify = on_step or _default_on_step
 
     ok, msg = validate_cv_text(cv_text)
     if not ok:
-        raise ValueError(f"CV không hợp lệ — dừng pipeline để tránh tốn quota API. {msg}")
+        raise ValueError(f"Invalid CV — stopping pipeline to avoid wasting API quota. {msg}")
 
     # Stage 1 — CV profile (cached)
     _tlog("stage 1/5: CV profile (Haiku, cached per CV hash)")
@@ -159,6 +161,7 @@ def run_pipeline(
             needed=TARGET_JOBS - len(jobs),
             exclude_urls={j.link for j in jobs},
             tried_queries=queries,
+            preferences=job_preferences,
         )
         result.usages.extend(usages)
         if extra:

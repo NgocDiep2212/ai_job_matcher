@@ -23,6 +23,27 @@ class JobList(BaseModel):
     jobs: List[JobItem] = Field(default_factory=list)
 
 
+class EnrichedJobEntry(BaseModel):
+    """LLM extraction row for one posting; link is attached in code by index."""
+
+    index: int
+    title: str = ""
+    company: str = ""
+    job_category: str = ""
+    location: str = ""
+    posted_date: str = ""
+    salary: str = ""
+    benefits: str = ""
+    required_skills: List[str] = Field(default_factory=list)
+    challenges: List[str] = Field(default_factory=list)
+    is_open_posting: bool = True
+    violates_preferences: bool = False
+
+
+class EnrichedJobList(BaseModel):
+    jobs: List[EnrichedJobEntry] = Field(default_factory=list)
+
+
 class CVProfile(BaseModel):
     """Unified CV analysis — produced by one cheap LLM call, cached per CV hash."""
 
@@ -74,6 +95,7 @@ class JobScore(BaseModel):
     soft_mismatches: int = 0          # wrong seniority / work mode
     match_reason: str = ""
     top_missing_skill: str = "None"
+    matched_skills: List[str] = Field(default_factory=list)  # subset of required_skills the candidate has
 
 
 class JobScoreList(BaseModel):
@@ -88,6 +110,7 @@ class MatchedJob(BaseModel):
     apply_probability: int = 0
     match_reason: str = ""
     top_missing_skill: str = "None"
+    matched_skills: List[str] = Field(default_factory=list)  # subset of job.required_skills the candidate has
 
 
 class RewrittenBullet(BaseModel):

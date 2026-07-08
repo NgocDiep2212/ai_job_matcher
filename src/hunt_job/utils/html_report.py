@@ -226,11 +226,11 @@ body {
 """
 
 PIPELINE_STEPS = [
-    ("profile", "Phân tích CV", "Haiku · cache theo CV hash"),
-    ("search", "Tìm việc (song song, 4+ nền tảng)", "Serper · query planner"),
-    ("verify_extract", "Xác minh link + trích xuất", "HTTP song song + Haiku"),
-    ("match", "Chấm điểm match", "Haiku · tính điểm bằng code"),
-    ("report", "Gợi ý CV + báo cáo", "Haiku + Jinja2 template"),
+    ("profile", "CV profile", "Haiku · cached by CV hash"),
+    ("search", "Job search (parallel, 4+ boards)", "Serper · query planner"),
+    ("verify_extract", "Verify links + extract fields", "Parallel HTTP + Haiku"),
+    ("match", "Match scoring", "Haiku · score math in code"),
+    ("report", "CV tips + report", "Haiku + Jinja2 template"),
 ]
 
 
@@ -258,9 +258,9 @@ def build_report_html(
     metrics_html = ""
     if metrics:
         cards = [
-            ("Tổng token", f"{metrics.get('total_tokens', 0):,}"),
-            ("Chi phí ước tính", f"${metrics.get('cost_blended_usd', 0):.4f}"),
-            ("Thời gian", f"{metrics.get('elapsed_seconds', 0):.1f}s"),
+            ("Total tokens", f"{metrics.get('total_tokens', 0):,}"),
+            ("Estimated cost", f"${metrics.get('cost_blended_usd', 0):.4f}"),
+            ("Duration", f"{metrics.get('elapsed_seconds', 0):.1f}s"),
             ("Input / Output", f"{metrics.get('prompt_tokens', 0):,} / {metrics.get('completion_tokens', 0):,}"),
         ]
         metrics_html = '<div class="metrics">' + "".join(
@@ -270,7 +270,7 @@ def build_report_html(
         ) + "</div>"
 
     return f"""<!DOCTYPE html>
-<html lang="vi">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -284,8 +284,8 @@ def build_report_html(
     <h1>🔥 {title}</h1>
     <div class="meta">
       <span>📅 {generated}</span>
-      <span class="badge">🤖 CrewAI · Sonnet/Haiku</span>
-      <span class="badge">🇻🇳 Vietnam Jobs</span>
+      <span class="badge">🤖 LiteLLM · Sonnet/Haiku</span>
+      <span class="badge">🔗 Verified links</span>
     </div>
   </div>
   {metrics_html}

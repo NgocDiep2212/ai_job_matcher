@@ -18,7 +18,7 @@ load_dotenv()
 
 
 class SerperSearchInput(BaseModel):
-    query: str = Field(..., description="Search query string")
+    query: str = Field(..., description="Search query string (use site: for job boards)")
 
 
 class DateAwareSerperTool(BaseTool):
@@ -28,11 +28,12 @@ class DateAwareSerperTool(BaseTool):
     ensuring job results are fresh and not months-old postings.
     """
 
-    name: str = "job_search"
+    name: str = "web_search"
     description: str = (
-        "Search for job postings on the web. "
-        "Returns only results posted in the past 30 days. "
-        "Input: a search query string. Use the site: operator to target specific job boards."
+        "Search the web for job postings (Google via Serper). "
+        "Returns only results from the past 30 days with Title, Link, Date, and Snippet. "
+        "Input: a search query string. Prefer site: operators for specific job boards "
+        "(e.g. site:itviec.com \"AI Engineer\" Ho Chi Minh)."
     )
     args_schema: Type[BaseModel] = SerperSearchInput
     n_results: int = 10
@@ -73,4 +74,8 @@ class DateAwareSerperTool(BaseTool):
         )
 
 
-search_tool = DateAwareSerperTool(n_results=10, tbs="qdr:m")
+# Primary name agents tend to call; alias keeps older prompts working.
+search_tool = DateAwareSerperTool(name="web_search", n_results=10, tbs="qdr:m")
+job_search_tool = DateAwareSerperTool(name="job_search", n_results=10, tbs="qdr:m")
+
+FALLBACK_SEARCH_TOOLS = [search_tool, job_search_tool]

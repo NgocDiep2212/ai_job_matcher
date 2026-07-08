@@ -34,7 +34,7 @@ class FallbackCandidates(BaseModel):
 def _build_agent():
     from crewai import LLM, Agent
 
-    from hunt_job.tools.job_tools import search_tool
+    from hunt_job.tools.job_tools import FALLBACK_SEARCH_TOOLS
 
     llm_kwargs: dict = {
         "model": MODEL_SMART,
@@ -54,15 +54,18 @@ def _build_agent():
     return Agent(
         role="Senior Headhunter",
         goal=(
-            "Find additional REAL, currently open job postings matching the "
-            "candidate's profile using creative site: searches. Return only "
-            "EXACT URLs copied from search results — never invent or modify URLs."
+            "Find additional REAL, currently open individual job postings matching "
+            "the candidate's profile. You MUST call the web_search tool (or job_search) "
+            "with creative site: queries — do not answer without using the tool. "
+            "Return only EXACT URLs copied from tool results — never invent or modify URLs. "
+            "Prefer fewer real postings over padding with listing or login pages."
         ),
         backstory=(
             "Senior headhunter expert at finding hard-to-locate openings by "
-            "varying job titles, skill keywords, and job boards."
+            "varying job titles, skill keywords, and job boards. Always uses the "
+            "web_search tool to run Google queries."
         ),
-        tools=[search_tool],
+        tools=list(FALLBACK_SEARCH_TOOLS),
         llm=LLM(**llm_kwargs),
         max_iter=FALLBACK_MAX_ITER,
         allow_delegation=False,
@@ -77,17 +80,33 @@ def find_more_candidates(
     needed: int,
     exclude_urls: set[str],
     tried_queries: list[str],
+    preferences: str = "",
 ) -> tuple[list[SearchCandidate], list[LLMUsage]]:
     """Run the gap-filler agent. Returns ([], []) on any failure — never raises."""
+    exclude_list = sorted(u for u in exclude_urls if u)[:30]
+    exclude_block = (
+        "\n".join(f"  - {u}" for u in exclude_list)
+        if exclude_list
+        else "  (none)"
+    )
+    prefs = preferences.strip() or "No specific preferences"
+
     prompt = (
-        f"We need about {needed} MORE job postings near {location} for this candidate:\n"
+        f"Find up to {needed} MORE individual job postings near {location} "
+        f"for this candidate (prefer fewer real postings over padding):\n"
         f"---\n{profile.to_prompt_block()}\n---\n\n"
+        f"Candidate preferences (avoid clear violations):\n{prefs}\n\n"
         f"These queries were already tried (avoid repeating them):\n"
         + "\n".join(f"  - {q}" for q in tried_queries[:10])
-        + "\n\nRun up to 4 NEW site: searches with different angles: alternative job titles, "
-        "adjacent roles, different skill keywords, or job boards not yet tried. "
-        "Collect the most promising job-posting URLs from the search results. "
-        "Copy every URL EXACTLY as returned by the search tool."
+        + "\n\nDo not return any of these URLs (already collected):\n"
+        + exclude_block
+        + "\n\nYou MUST use the web_search tool (alias: job_search) — call it up to 4 times "
+        "with NEW site: queries (alternative titles, adjacent roles, different skill keywords, "
+        "or boards not yet tried). Do not claim the tool is unavailable. "
+        "Collect only individual job-posting URLs from the tool output (not search-result lists "
+        "or expired notices). "
+        "Copy every URL, title, snippet, and date EXACTLY as returned by web_search — "
+        "never invent or modify them."
     )
 
     try:
@@ -120,4 +139,4 @@ def find_more_candidates(
         for c in parsed.candidates
         if c.url and c.url.strip().lower().rstrip("/") not in exclude
     ]
-    return candidates, usages
+    return candidates[: max(0, needed)], usages

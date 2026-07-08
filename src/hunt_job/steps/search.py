@@ -44,6 +44,10 @@ _DOMAIN_PLATFORMS: dict[str, list[str]] = {
     "healthcare": ["healthcarejobsite.com"],
 }
 
+# These boards index Vietnamese/regional jobs and respond poorly to long English
+# quoted titles like "LLM Application Engineer". Use short unquoted keywords instead.
+_KEYWORD_MODE_PLATFORMS: frozenset[str] = frozenset({"itviec.com", "topdev.vn"})
+
 _TECH_HINTS = (
     "software", "engineer", "developer", "data", "ai", "machine learning",
     "devops", "qa", "it ", "information technology", "backend", "frontend",
@@ -118,6 +122,24 @@ def _detect_domain_key(profile: CVProfile) -> str | None:
     return None
 
 
+def _title_keywords(title: str) -> str:
+    """Return 2–3 core searchable words from a title, dropping generic suffixes.
+
+    "AI Automation Engineer" → "AI Automation"
+    "LLM Application Engineer" → "LLM Application"
+    "Workflow Automation Developer" → "Workflow Automation"
+    """
+    stop = {
+        "engineer", "developer", "specialist", "manager", "lead", "senior",
+        "junior", "fresher", "intern", "officer", "executive", "staff",
+    }
+    words = [
+        w for w in title.replace("/", " ").replace("-", " ").split()
+        if w.lower() not in stop and len(w) > 1
+    ]
+    return " ".join(words[:3])
+
+
 def _next_title(titles: list[str], slot: int) -> str:
     """Limit-independent title stream: primary, primary, secondary, repeat.
 
@@ -163,10 +185,19 @@ def plan_queries(
     while len(queries) < limit and i < max_attempts:
         platform = platforms[i % len(platforms)]
         title = _next_title(titles, len(queries))
-        q = f'site:{platform} "{title}" {loc_token}'.strip()
+        # Boards like itviec/topdev don't index long English titles well.
+        # Use short unquoted keywords so Serper finds actual results.
+        if platform in _KEYWORD_MODE_PLATFORMS:
+            kw = _title_keywords(title)
+            q = f"site:{platform} {kw} {loc_token}".strip()
+        else:
+            q = f'site:{platform} "{title}" {loc_token}'.strip()
         if q in queries and skills:
             skill = skills[(i // len(platforms)) % len(skills)]
-            q = f'site:{platform} "{title}" {skill} {loc_token}'.strip()
+            if platform in _KEYWORD_MODE_PLATFORMS:
+                q = f"site:{platform} {_title_keywords(title)} {skill} {loc_token}".strip()
+            else:
+                q = f'site:{platform} "{title}" {skill} {loc_token}'.strip()
         if q not in queries:
             queries.append(q)
         i += 1
@@ -176,7 +207,9 @@ def plan_queries(
 def title_relevance(text: str, profile: CVProfile) -> int:
     """Score how well a job title/snippet matches the candidate's target titles.
 
-    Primary title_groups weigh more. Over-senior roles are penalized for juniors.
+    Primary title_groups weigh more.
+    Over-senior roles penalized for juniors; under-level roles (intern/fresher)
+    penalized for candidates who already have experience.
     """
     hay = (text or "").lower()
     if not hay:
@@ -194,11 +227,20 @@ def title_relevance(text: str, profile: CVProfile) -> int:
         score += weight * sum(1 for t in tokens if t in hay)
 
     level = (profile.experience_level or "").lower()
+
+    # Over-senior penalty: junior/entry/intern candidates should not chase lead/principal roles
     if level in ("junior", "entry", "intern"):
         if any(w in hay for w in ("principal", "staff ", "staff-", "director", "head of", "vp ")):
             score -= 6
         elif "senior" in hay or "lead" in hay:
             score -= 2
+
+    # Under-level penalty: candidates with real experience should not be ranked
+    # alongside intern/fresher postings ahead of mid-level roles.
+    if level in ("junior", "mid", "senior", "lead"):
+        if any(w in hay for w in ("intern", "fresher", "trainee", "apprentice")):
+            score -= 5
+
     return score
 
 

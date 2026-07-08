@@ -12,7 +12,7 @@ from hunt_job.utils.cv_cache import get_cv_hash, load_cache, save_cache
 from hunt_job.utils.json_parse import parse_model_from_llm
 from hunt_job.utils.llm_client import MODEL_CHEAP, LLMUsage, chat
 
-PROFILE_PROMPT_VERSION = "v2"
+PROFILE_PROMPT_VERSION = "v3"
 
 _PROFILE_PROMPT = """\
 Analyze this CV and return ONLY a JSON object — no markdown, no explanation.
@@ -30,6 +30,7 @@ Format:
 }
 
 Rules:
+- experience_level: exactly one of: junior | mid | senior | lead
 - Use natural skill category names matching the candidate's domain (at most 8 categories, 10 skills each)
 - List only skills the candidate demonstrably has — never invent skills
 - Normalize aliases: "React.js" -> "React", "node" -> "Node.js", "Postgres" -> "PostgreSQL"
@@ -42,6 +43,10 @@ Rules:
   generic title is clearly their primary identity on the CV
 - Do NOT list a title the candidate cannot realistically apply for at their level (e.g. Principal
   for a junior)
+- strengths: outcomes or differentiators evidenced in the CV (metrics, ownership, domain depth)
+  — do not repeat the skills list
+- gaps: skills or experience the candidate lacks for title_groups[0] specifically (not generic
+  soft skills). Prefer 2–4 concrete, learnable items
 
 CV:
 {cv_text}

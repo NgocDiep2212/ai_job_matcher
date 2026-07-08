@@ -41,7 +41,8 @@ Format:
       "hard_skill_gaps": 0,
       "soft_mismatches": 0,
       "match_reason": "1 concise sentence — the primary driver of the score",
-      "top_missing_skill": "single most critical missing skill, or 'None'"
+      "top_missing_skill": "single most critical missing skill, or 'None'",
+      "matched_skills": ["required skills the candidate has, copied verbatim"]
     }
   ]
 }
@@ -50,14 +51,32 @@ Scoring criteria:
 - skill_overlap: how many of the job's required skills the candidate has;
   give partial credit for closely related skills (e.g. "LangChain" satisfies
   "AI framework experience"). Derive strictly from the profile — never inflate.
+  Anchors:
+  - 90–100: nearly all required skills (incl. close equivalents)
+  - 60–75: core skills present, missing 1–2 important ones
+  - 30–50: partial overlap, wrong primary stack
+  - 0–20: different domain
 - role_fit: does the title/category align with the candidate's level and domain?
   Higher when the role is a natural next step or lateral move.
 - preference_alignment: match against the stated preferences (salary, work mode,
-  company type, seniority). If a criterion is not stated in the job, score it neutral.
-- hard_skill_gaps: count of required skills COMPLETELY absent from the profile.
+  company type, seniority). Score 50 (neutral) for any criterion not stated in
+  the job or not present in preferences. Only go below 50 when the job clearly
+  conflicts with a stated preference; above 50 when it clearly satisfies one.
+- hard_skill_gaps: count of required skills with NO profile equivalent (not partial
+  credit). Must be consistent with skill_overlap (high overlap ⇒ few/zero gaps).
 - soft_mismatches: count of wrong-seniority or wrong-work-mode mismatches.
-- salary_above_expectation: true if stated salary is clearly above the candidate's
-  likely expectation for their level.
+- salary_above_expectation: true ONLY when (1) preferences explicitly state a
+  salary/budget expectation AND (2) the job states a salary clearly above that
+  expectation. Otherwise false — never invent an expected salary from level alone.
+- top_missing_skill: the single most important required skill that is COMPLETELY absent
+  from the candidate's profile. Use 'None' ONLY when skill_overlap >= 90 AND the
+  candidate genuinely has every required skill listed. If the job lists any required
+  skills and skill_overlap is below 90, you MUST name a concrete missing skill
+  (e.g. "LangChain", "RPA tooling", "TypeScript") — do not default to 'None'.
+- matched_skills: the subset of THIS job's "Required skills" (see job block below)
+  that the candidate has, including close equivalents (same judgment as skill_overlap).
+  Copy each entry EXACTLY as it appears in "Required skills" — do not paraphrase,
+  reorder words, or invent skills that were not listed. Empty list if none match.
 
 Jobs:
 {jobs}
@@ -92,7 +111,7 @@ def compute_match(score: JobScore) -> tuple[int, int]:
     prob = float(match)
     if score.salary_above_expectation:
         prob += 5
-    prob -= 10 * max(0, score.hard_skill_gaps)   # 5% per hard gap
+    prob -= 10 * max(0, score.hard_skill_gaps)
     prob -= 5 * max(0, score.soft_mismatches)
     prob = max(0, min(95, round(prob)))
 
@@ -130,12 +149,21 @@ def score_jobs(
             if not (0 <= score.index < len(batch)):
                 continue
             match_score, apply_prob = compute_match(score)
+            job = batch[score.index]
+            # Guard against the LLM inventing skills that weren't in the job's
+            # required_skills list — keep only verbatim (case-insensitive) matches.
+            required_lower = {s.strip().lower() for s in job.required_skills}
+            matched_skills = [
+                s for s in score.matched_skills
+                if s.strip().lower() in required_lower
+            ]
             matched.append(MatchedJob(
-                job=batch[score.index],
+                job=job,
                 match_score=match_score,
                 apply_probability=apply_prob,
                 match_reason=score.match_reason,
                 top_missing_skill=score.top_missing_skill or "None",
+                matched_skills=matched_skills,
             ))
 
     matched.sort(key=lambda m: m.match_score, reverse=True)

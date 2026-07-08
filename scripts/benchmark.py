@@ -99,7 +99,7 @@ def export_charts(runs: list[RunMetrics]) -> None:
     idx = list(range(1, len(runs) + 1))
     costs = [r.cost_blended_usd for r in runs]
 
-    _save_bar(idx, costs, "Chi phí ước tính theo từng lần chạy", "USD",
+    _save_bar(idx, costs, "Estimated cost per run", "USD",
               os.path.join(OUTPUT_DIR, "benchmark_cost_per_run.png"))
 
     cumulative = []
@@ -109,7 +109,7 @@ def export_charts(runs: list[RunMetrics]) -> None:
         cumulative.append(acc)
     plt.figure(figsize=(8, 4.5))
     plt.plot(idx, cumulative, marker="o", color="#36B37E")
-    plt.title("Chi phí tích luỹ qua các lần chạy")
+    plt.title("Cumulative cost across runs")
     plt.xlabel("Run")
     plt.ylabel("USD")
     plt.grid(True, alpha=0.3)
@@ -123,7 +123,7 @@ def export_charts(runs: list[RunMetrics]) -> None:
     labels = [str(i) for i in idx]
     plt.bar(labels, prompt, label="prompt", color="#4C9AFF")
     plt.bar(labels, completion, bottom=prompt, label="completion", color="#FFAB00")
-    plt.title("Cơ cấu token theo từng lần chạy")
+    plt.title("Token breakdown per run")
     plt.xlabel("Run")
     plt.ylabel("Tokens")
     plt.legend()
@@ -135,13 +135,13 @@ def export_charts(runs: list[RunMetrics]) -> None:
     avg_all_smart = sum(r.cost_all_smart_usd for r in runs) / len(runs)
     plt.figure(figsize=(6, 4.5))
     bars = plt.bar(
-        ["1 tier (toàn Sonnet)", "Mix Sonnet+Haiku"],
+        ["1 tier (all Sonnet)", "Mix Sonnet+Haiku"],
         [avg_all_smart, avg_mix],
         color=["#FF5630", "#36B37E"],
     )
     saving = (1 - avg_mix / avg_all_smart) * 100 if avg_all_smart else 0
-    plt.title(f"Tiết kiệm nhờ mix model: ~{saving:.0f}% / lần chạy")
-    plt.ylabel("USD / run (trung bình)")
+    plt.title(f"Savings from model mix: ~{saving:.0f}% / run")
+    plt.ylabel("USD / run (average)")
     for b, v in zip(bars, [avg_all_smart, avg_mix]):
         plt.text(b.get_x() + b.get_width() / 2, v, f"${v:.4f}",
                  ha="center", va="bottom")

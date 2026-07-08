@@ -99,10 +99,10 @@ def _parse_with_ocr(cv_path: str) -> str:
     """OCR for image-only PDFs (PyMuPDF render + Tesseract). No Poppler required."""
     if not _configure_tesseract():
         raise ValueError(
-            "PDF này là file ảnh (không có lớp text). Cần cài Tesseract OCR:\n"
+            "This PDF is image-only (no text layer). Install Tesseract OCR:\n"
             "  winget install UB-Mannheim.TesseractOCR\n"
-            "hoặc đặt biến môi trường TESSERACT_CMD=đường_dẫn\\tesseract.exe\n"
-            "Hoặc dán nội dung CV trực tiếp trong Streamlit."
+            "or set TESSERACT_CMD=path\\to\\tesseract.exe\n"
+            "Or paste the CV text directly in Streamlit."
         )
 
     import fitz
@@ -130,21 +130,22 @@ def _parse_with_ocr(cv_path: str) -> str:
 
 def validate_cv_text(cv_text: str) -> Tuple[bool, str]:
     if not cv_text or not cv_text.strip():
-        return False, "CV trống sau khi parse."
+        return False, "CV is empty after parsing."
 
-    if cv_text.startswith("Lỗi khi parse CV:") or cv_text.startswith("Không thể trích xuất"):
+    if cv_text.startswith("Error parsing CV:") or cv_text.startswith("Could not extract"):
         return False, cv_text
 
     if _alnum_count(cv_text) < MIN_CV_ALNUM_CHARS:
         hint = (
-            "PDF có thể là ảnh scan — cài Tesseract (winget install UB-Mannheim.TesseractOCR) "
-            "hoặc dán text CV trong Streamlit."
+            "PDF may be a scan — install Tesseract (winget install UB-Mannheim.TesseractOCR) "
+            "or paste the CV text in Streamlit."
             if "Tesseract" not in cv_text
             else ""
         )
         return (
             False,
-            f"CV chỉ có {_alnum_count(cv_text)} ký tự hữu ích (cần ≥{MIN_CV_ALNUM_CHARS}). {hint}".strip(),
+            f"CV has only {_alnum_count(cv_text)} useful characters "
+            f"(need ≥{MIN_CV_ALNUM_CHARS}). {hint}".strip(),
         )
 
     return True, ""
@@ -172,7 +173,7 @@ def parse_cv(cv_path: str) -> str:
     except ValueError:
         raise
     except Exception as e:
-        return f"Lỗi khi parse CV: {e}"
+        return f"Error parsing CV: {e}"
 
     ok, msg = validate_cv_text(text)
     if not ok:
