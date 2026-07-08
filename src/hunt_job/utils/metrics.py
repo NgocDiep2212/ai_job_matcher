@@ -81,11 +81,19 @@ def summarize_run(
     elapsed_seconds: float,
     smart_model: str = "anthropic/claude-sonnet-4-6",
     cheap_model: str = "anthropic/claude-haiku-4-5",
-    smart_fraction: float = 0.5,
+    smart_fraction: float = 0.65,
     label: str = "",
     extra: dict[str, Any] | None = None,
 ) -> RunMetrics:
-    """Build a RunMetrics record from a crewai UsageMetrics object."""
+    """Build a RunMetrics record from a crewai UsageMetrics object.
+
+    smart_fraction: estimated share of tokens consumed by the smart-tier (Sonnet) agents.
+    Only job_researcher uses Sonnet; it runs ~6 searches + link checks + multi-step
+    reasoning, so it dominates token usage (~65%). The remaining 4 Haiku agents handle
+    lighter extraction/formatting tasks.
+    Actual split is unknown at crew level (CrewAI reports aggregate only), so this is a
+    calibrated estimate. True cost lies between cost_all_cheap_usd and cost_all_smart_usd.
+    """
     prompt = int(getattr(token_usage, "prompt_tokens", 0) or 0)
     completion = int(getattr(token_usage, "completion_tokens", 0) or 0)
     cached = int(getattr(token_usage, "cached_prompt_tokens", 0) or 0)
@@ -109,6 +117,56 @@ def summarize_run(
         smart_model=smart_model,
         cheap_model=cheap_model,
         smart_fraction=f,
+        label=label,
+        extra=extra or {},
+    )
+
+
+def summarize_usages(
+    usages: list,
+    elapsed_seconds: float,
+    smart_model: str = "anthropic/claude-sonnet-4-6",
+    cheap_model: str = "anthropic/claude-haiku-4-5",
+    label: str = "",
+    extra: dict[str, Any] | None = None,
+) -> RunMetrics:
+    """Exact cost accounting from per-call LLMUsage records (see utils.llm_client).
+
+    Unlike summarize_run (which blends an estimated smart/cheap split from
+    CrewAI's aggregate counter), every call here is billed at its actual model
+    rate. cost_blended_usd therefore holds the EXACT cost.
+    """
+    prompt = sum(u.prompt_tokens for u in usages)
+    completion = sum(u.completion_tokens for u in usages)
+    cached = sum(u.cached_prompt_tokens for u in usages)
+
+    exact_cost = sum(
+        cost_for_model(
+            u.prompt_tokens, u.completion_tokens, u.cached_prompt_tokens,
+            u.model or cheap_model,
+        )
+        for u in usages
+    )
+
+    smart_tokens = sum(
+        u.total_tokens for u in usages if (u.model or "") == smart_model
+    )
+    total = prompt + completion
+    smart_fraction = (smart_tokens / total) if total else 0.0
+
+    return RunMetrics(
+        timestamp=datetime.now().isoformat(timespec="seconds"),
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        cached_prompt_tokens=cached,
+        total_tokens=total,
+        elapsed_seconds=round(elapsed_seconds, 2),
+        cost_blended_usd=round(exact_cost, 6),
+        cost_all_smart_usd=round(cost_for_model(prompt, completion, cached, smart_model), 6),
+        cost_all_cheap_usd=round(cost_for_model(prompt, completion, cached, cheap_model), 6),
+        smart_model=smart_model,
+        cheap_model=cheap_model,
+        smart_fraction=round(smart_fraction, 4),
         label=label,
         extra=extra or {},
     )

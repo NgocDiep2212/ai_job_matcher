@@ -23,6 +23,8 @@ dependencies = [
     "pymupdf>=1.26.7",
     "pillow>=12.2.0",
     "markdown>=3.10.2",
+    "jinja2>=3.1.0",
+    "beautifulsoup4>=4.12.0",
 ]
 
 [project.scripts]
@@ -32,6 +34,3 @@ run_crew = "hunt_job.main:run"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
-
-[tool.crewai]
-type = "crew"

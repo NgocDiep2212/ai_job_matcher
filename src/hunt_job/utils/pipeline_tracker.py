@@ -1,16 +1,19 @@
-"""Track crew pipeline progress for Streamlit UI (file + event listener)."""
+"""Track pipeline progress for the Streamlit UI (status file).
+
+The pipeline calls write_pipeline_status directly after each stage — no CrewAI
+event listener needed anymore.
+"""
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Callable
-
-from crewai.events import BaseEventListener
-from crewai.events.types.task_events import TaskCompletedEvent
+from typing import Any
 
 from hunt_job.utils.html_report import PIPELINE_STEPS
 
 STATUS_FILE = Path("outputs/.pipeline_status.json")
+
+PIPELINE_STAGE_COUNT = len(PIPELINE_STEPS)
 
 TASK_ORDER = [tid for tid, _, _ in PIPELINE_STEPS]
 TASK_LABELS = {tid: label for tid, label, _ in PIPELINE_STEPS}
@@ -68,30 +71,3 @@ def status_to_step_tuples(data: dict[str, Any]) -> list[tuple[str, str, str]]:
     if steps:
         return [(s["id"], s["label"], s["state"]) for s in steps]
     return [(tid, label, "pending") for tid, label, _ in PIPELINE_STEPS]
-
-
-class PipelineProgressListener(BaseEventListener):
-    """Update pipeline status file after each task completes."""
-
-    def __init__(self, on_step: Callable[[int, str], None] | None = None):
-        super().__init__()
-        self._on_step = on_step
-        self._completed = 0
-
-    def setup_listeners(self, crewai_event_bus) -> None:
-        @crewai_event_bus.on(TaskCompletedEvent)
-        def _on_task_done(_source: Any, event: TaskCompletedEvent) -> None:
-            name = (event.task_name or "").strip()
-            idx = self._completed
-            for i, tid in enumerate(TASK_ORDER):
-                if tid in name or TASK_LABELS.get(tid, "") in name:
-                    idx = i + 1
-                    break
-            else:
-                idx = min(self._completed + 1, len(PIPELINE_STEPS))
-
-            self._completed = idx
-            write_pipeline_status(idx, running=idx < len(PIPELINE_STEPS))
-            if self._on_step and idx <= len(PIPELINE_STEPS):
-                label = PIPELINE_STEPS[min(idx - 1, len(PIPELINE_STEPS) - 1)][1]
-                self._on_step(idx, label)
