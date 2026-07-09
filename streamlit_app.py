@@ -15,7 +15,7 @@ logging.getLogger("litellm").setLevel(logging.ERROR)
 import pandas as pd
 import streamlit as st
 
-from src.hunt_job.pipeline import run_pipeline, get_crew_logs, clear_crew_logs
+from src.hunt_job.pipeline import run_pipeline
 from src.hunt_job.utils.cv_generator import generate_updated_cv
 from src.hunt_job.utils.cv_parser import parse_cv, validate_cv_text
 from src.hunt_job.utils.html_report import (
@@ -220,7 +220,6 @@ def _init_session() -> None:
         "docx_path": None,
         "crew_job": None,
         "crew_error": None,
-        "crew_logs": [],
         "location": "Ho Chi Minh City, Vietnam",
         "job_preferences": "",
     }
@@ -230,18 +229,18 @@ def _init_session() -> None:
 
 
 def _render_pipeline_sidebar() -> None:
-    st.markdown("#### Trạng thái pipeline")
+    st.markdown("#### Pipeline status")
     steps = st.session_state.pipeline_steps
     # st.html() renders inline in the page context (no sandbox, no FOUC, fonts inherited)
     st.html(render_pipeline_html(steps))
     if st.session_state.run_complete:
-        st.success("Hoàn thành")
+        st.success("Complete")
     elif st.session_state.crew_job:
-        st.info("Đang chạy pipeline…")
+        st.info("Pipeline running…")
     elif any(s[2] == "running" for s in steps):
-        st.info("Đang xử lý…")
+        st.info("Processing…")
     else:
-        st.caption("Upload CV và bấm **Chạy AI Agent**")
+        st.caption("Upload a CV and click **Run AI Agent**")
 
 
 def _render_native_pipeline(steps: list[tuple[str, str, str]], container) -> None:
@@ -273,13 +272,13 @@ def _run_crew_job(job: dict) -> None:
     step_placeholders: list = []
 
     with main_pipe:
-        st.markdown("### Tiến trình đang chạy")
+        st.markdown("### Live progress")
         for _, label, _ in PIPELINE_STEPS:
             ph = st.empty()
-            ph.info(f"○ {label} — chờ")
+            ph.info(f"○ {label} — pending")
             step_placeholders.append(ph)
 
-    progress = st.progress(0, text="Khởi động pipeline…")
+    progress = st.progress(0, text="Starting pipeline…")
 
     def on_step(completed: int, _label: str) -> None:
         write_pipeline_status(completed, running=completed < len(PIPELINE_STEPS))
@@ -287,21 +286,20 @@ def _run_crew_job(job: dict) -> None:
             if i < completed:
                 step_placeholders[i].success(f"✅ {lab}")
             elif i == completed and completed < len(PIPELINE_STEPS):
-                step_placeholders[i].warning(f"⏳ {lab} — đang chạy…")
+                step_placeholders[i].warning(f"⏳ {lab} — running…")
         st.session_state.pipeline_steps = status_to_step_tuples(read_pipeline_status())
         progress.progress(
             min(completed / len(PIPELINE_STEPS), 1.0),
-            text=f"Hoàn thành {completed}/{len(PIPELINE_STEPS)} bước",
+            text=f"Completed {completed}/{len(PIPELINE_STEPS)} steps",
         )
 
-    with st.status("Pipeline đang chạy…", expanded=True) as status:
+    with st.status("Pipeline running…", expanded=True) as status:
         start = time.perf_counter()
         # Restore original terminal stdout so pipeline logs appear in the terminal.
         # Streamlit may redirect sys.stdout to its own buffer inside st.status() context.
         _captured_stdout = sys.stdout
         sys.stdout = _TERMINAL
         try:
-            clear_crew_logs()
             _tprint("=== [JobMatcher] pipeline starting ===")
             result = run_pipeline(
                 cv_text,
@@ -322,16 +320,16 @@ def _run_crew_job(job: dict) -> None:
             st.session_state.pipeline_steps = status_to_step_tuples(read_pipeline_status())
             if msg:
                 st.error(msg)
-            status.update(label="Lỗi", state="error", description=msg)
+            status.update(label="Error", state="error", description=msg)
             raise
         finally:
             sys.stdout = _captured_stdout
         elapsed = time.perf_counter() - start
-        status.update(label="Hoàn thành!", state="complete")
+        status.update(label="Complete!", state="complete")
 
     for i, (_, label, _) in enumerate(PIPELINE_STEPS):
         step_placeholders[i].success(f"✅ {label}")
-    progress.progress(1.0, text="Đã xong tất cả bước")
+    progress.progress(1.0, text="All steps finished")
 
     write_pipeline_status(len(PIPELINE_STEPS), running=False)
     st.session_state.pipeline_steps = status_to_step_tuples(read_pipeline_status())
@@ -356,7 +354,6 @@ def _run_crew_job(job: dict) -> None:
     st.session_state.report_html = report_html
     st.session_state.metrics_dict = metrics_dict
     st.session_state.crew_error = None
-    st.session_state.crew_logs = get_crew_logs()
 
     if cv_path and os.path.exists(cv_path):
         try:
@@ -375,12 +372,12 @@ def _run_crew_job(job: dict) -> None:
     except PermissionError:
         st.session_state.docx_path = None
         st.warning(
-            "Không ghi được `my_cv_updated.docx` — đóng file nếu đang mở trong Word/IDE, "
-            "rồi tải báo cáo HTML hoặc chạy lại."
+            "Could not write `my_cv_updated.docx` — close the file if it is open in Word/IDE, "
+            "then download the HTML report or run again."
         )
     except OSError as e:
         st.session_state.docx_path = None
-        st.warning(f"Không tạo được file DOCX: {e}")
+        st.warning(f"Could not create DOCX file: {e}")
 
 
 _init_session()
@@ -399,7 +396,7 @@ if st.session_state.crew_job and not st.session_state.run_complete:
     _loc = st.session_state.get("location", "Ho Chi Minh City, Vietnam")
     st.markdown(
         '<div class="hero"><h1>🔥 AI Job Matcher</h1>'
-        f"<p>Đang phân tích CV và tìm việc phù hợp tại <strong>{_loc}</strong>…</p></div>",
+        f"<p>Analyzing CV and finding matching jobs in <strong>{_loc}</strong>…</p></div>",
         unsafe_allow_html=True,
     )
     job = st.session_state.crew_job
@@ -415,17 +412,21 @@ if st.session_state.crew_job and not st.session_state.run_complete:
 with st.sidebar:
     _render_pipeline_sidebar()
     st.divider()
-    with st.expander("Chi tiết 5 bước", expanded=False):
+    with st.expander("5-step details", expanded=False):
         for _task_id, label, detail in PIPELINE_STEPS:
             st.markdown(f"**{label}**  \n_{detail}_")
     st.divider()
     loc = st.session_state.get("location", "Ho Chi Minh City, Vietnam")
-    st.caption(f"📍 Địa điểm: **{loc}**  \n🔍 Nhóm job: tự suy từ CV  \n📌 Nền tảng: chọn theo khu vực")
+    st.caption(
+        f"📍 Location: **{loc}**  \n"
+        "🔍 Job titles: inferred from CV  \n"
+        "📌 Boards: chosen by region"
+    )
 
 st.markdown(
     '<div class="hero"><h1>🔥 AI Job Matcher Agent</h1>'
-    "<p>Pipeline 5 bước · 1 agent + Haiku trực tiếp · Tự phân tích kỹ năng từ CV · Tìm 12+ job phù hợp · "
-    "Lương / Đãi ngộ / Thử thách / Kỹ năng bắt buộc · Link đã xác minh</p></div>",
+    "<p>7-stage pipeline · 1 fallback agent + direct Haiku calls · Skills from CV · "
+    "12+ matched jobs · Salary / Benefits / Challenges / Required skills · Verified links</p></div>",
     unsafe_allow_html=True,
 )
 
@@ -433,55 +434,55 @@ col_cv, col_run = st.columns([3, 2], gap="large")
 
 with col_cv:
     st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.subheader("📄 CV đầu vào")
+    st.subheader("📄 CV input")
     uploaded_file = st.file_uploader("Upload CV (PDF)", type=["pdf"], label_visibility="collapsed")
     cv_paste = st.text_area(
-        "Hoặc dán nội dung CV",
+        "Or paste CV text",
         height=88,
-        placeholder="Dùng khi PDF là ảnh/Canva không đọc được text…",
+        placeholder="Use when the PDF is image/Canva and has no extractable text…",
     )
     location_input = st.text_input(
-        "📍 Địa điểm tìm việc",
+        "📍 Job search location",
         value=st.session_state.location,
         placeholder="e.g. Ho Chi Minh City, Vietnam · Singapore · Remote",
         help=(
-            "Điền thành phố / quốc gia để agent tìm đúng nền tảng và địa điểm. "
-            "Ví dụ: 'Hanoi, Vietnam', 'Singapore', 'Australia', 'Remote'."
+            "City / country so the pipeline picks the right boards and location. "
+            "Examples: 'Hanoi, Vietnam', 'Singapore', 'Australia', 'Remote'."
         ),
     )
     st.session_state.location = location_input.strip() or "Ho Chi Minh City, Vietnam"
 
-    st.markdown("**⚙️ Yêu cầu công việc** *(tuỳ chọn)*")
+    st.markdown("**⚙️ Job preferences** *(optional)*")
     col_p1, col_p2 = st.columns(2)
     with col_p1:
         salary_min = st.text_input(
-            "Lương tối thiểu",
-            placeholder="VD: $800, 20 triệu VND",
+            "Minimum salary",
+            placeholder="e.g. $800, 20M VND",
             key="pref_salary",
         )
         work_mode = st.selectbox(
-            "Hình thức làm việc",
-            ["Bất kỳ", "Remote", "Hybrid", "Onsite"],
+            "Work mode",
+            ["Any", "Remote", "Hybrid", "Onsite"],
             key="pref_work_mode",
         )
     with col_p2:
         company_type = st.selectbox(
-            "Loại công ty",
-            ["Bất kỳ", "Startup", "Corporate / Tập đoàn", "Agency", "Product company"],
+            "Company type",
+            ["Any", "Startup", "Corporate", "Agency", "Product company"],
             key="pref_company_type",
         )
         exclude_keywords = st.text_input(
-            "Loại trừ (từ khoá)",
-            placeholder="VD: intern, unpaid, game",
+            "Exclude (keywords)",
+            placeholder="e.g. intern, unpaid, game",
             key="pref_exclude",
         )
 
     prefs_parts = []
     if salary_min:
         prefs_parts.append(f"Minimum salary: {salary_min}")
-    if work_mode != "Bất kỳ":
+    if work_mode != "Any":
         prefs_parts.append(f"Work mode: {work_mode}")
-    if company_type != "Bất kỳ":
+    if company_type != "Any":
         prefs_parts.append(f"Company type: {company_type}")
     if exclude_keywords:
         prefs_parts.append(f"Exclude jobs containing: {exclude_keywords}")
@@ -504,39 +505,39 @@ if uploaded_file:
     if not ok and cv_paste and cv_paste.strip():
         cv_preview = cv_paste.strip()
         ok, cv_msg = validate_cv_text(cv_preview)
-        st.info("Dùng nội dung CV dán thủ công.")
-    with st.expander("Xem trước CV", expanded=not ok):
+        st.info("Using pasted CV text.")
+    with st.expander("CV preview", expanded=not ok):
         st.text(cv_preview[:4000] + ("…" if len(cv_preview) > 4000 else ""))
-        st.caption(f"{len(cv_preview)} ký tự")
+        st.caption(f"{len(cv_preview)} characters")
     if not ok:
         st.error(cv_msg)
 elif cv_paste and cv_paste.strip():
     cv_preview = cv_paste.strip()
     ok, cv_msg = validate_cv_text(cv_preview)
-    with st.expander("Xem trước CV (dán)", expanded=True):
+    with st.expander("CV preview (pasted)", expanded=True):
         st.text(cv_preview[:4000])
     if not ok:
         st.error(cv_msg)
 
 with col_run:
     st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.subheader("⚙️ Điều khiển")
+    st.subheader("⚙️ Controls")
     _render_native_pipeline(st.session_state.pipeline_steps, st.container())
 
     run_label = (
         uploaded_file.name if uploaded_file else ("cv-paste" if cv_paste else "run")
     )
-    proxy_note = " ~1–3 phút qua proxy" if os.getenv("ANTHROPIC_BASE_URL") else " ~30–90 giây"
+    proxy_note = " ~1–3 min via proxy" if os.getenv("ANTHROPIC_BASE_URL") else " ~30–90 seconds"
     run_clicked = st.button(
-        "🔥 Chạy AI Agent",
+        "🔥 Run AI Agent",
         disabled=not ok or bool(st.session_state.crew_job),
         type="primary",
         use_container_width=True,
     )
     if not ok:
-        st.caption("Cần PDF hợp lệ hoặc dán CV trước khi chạy.")
+        st.caption("Need a valid PDF or pasted CV before running.")
     else:
-        st.caption(f"Ước tính{proxy_note}")
+        st.caption(f"Estimated{proxy_note}")
     st.markdown("</div>", unsafe_allow_html=True)
 
 if run_clicked and ok:
@@ -555,66 +556,64 @@ if run_clicked and ok:
     st.rerun()
 
 if st.session_state.crew_error and not st.session_state.run_complete:
-    st.error(f"Lần chạy trước thất bại: {st.session_state.crew_error[:500]}")
+    st.error(f"Previous run failed: {st.session_state.crew_error[:500]}")
 
 # --- Results ---
 if st.session_state.run_complete and st.session_state.report_html:
     st.divider()
     m = st.session_state.metrics_dict or {}
-    st.subheader("📊 Kết quả")
+    st.subheader("📊 Results")
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Tổng token", f"{m.get('total_tokens', 0):,}")
+    c1.metric("Total tokens", f"{m.get('total_tokens', 0):,}")
     c2.metric("Input / Output", f"{m.get('prompt_tokens', 0):,} / {m.get('completion_tokens', 0):,}")
-    c3.metric("Chi phí ước tính", f"${m.get('cost_blended_usd', 0):.4f}")
-    c4.metric("Thời gian", f"{m.get('elapsed_seconds', 0):.1f}s")
+    c3.metric("Estimated cost", f"${m.get('cost_blended_usd', 0):.4f}")
+    c4.metric("Duration", f"{m.get('elapsed_seconds', 0):.1f}s")
 
     _html_iframe(st.session_state.report_html, height=760)
     col_dl1, col_dl2 = st.columns(2)
     col_dl1.download_button(
-        "📥 Tải report.html",
+        "📥 Download report.html",
         st.session_state.report_html,
         file_name="job_match_report.html",
         mime="text/html",
         use_container_width=True,
     )
     col_dl2.download_button(
-        "📝 Tải raw markdown",
+        "📝 Download raw markdown",
         st.session_state.report_md or "",
         file_name="job_match_report.md",
         mime="text/markdown",
         use_container_width=True,
     )
 
-    # ── In-app log viewer ──────────────────────────────────────────────────
-    crew_logs = st.session_state.get("crew_logs", [])
-    if crew_logs:
-        with st.expander(f"📋 Agent logs ({len(crew_logs)} lines)", expanded=False):
-            st.code("\n".join(crew_logs), language=None)
-
     docx_path = st.session_state.docx_path
     if docx_path and Path(docx_path).is_file():
         with open(docx_path, "rb") as f:
             st.download_button(
-                "📥 Tải CV gợi ý (.docx)",
+                "📥 Download suggested CV (.docx)",
                 f,
                 file_name=Path(docx_path).name,
                 use_container_width=True,
             )
     elif Path("outputs/my_cv_updated.docx").is_file():
         with open("outputs/my_cv_updated.docx", "rb") as f:
-            st.download_button("📥 Tải CV gợi ý (.docx)", f, file_name="my_cv_updated.docx")
+            st.download_button(
+                "📥 Download suggested CV (.docx)",
+                f,
+                file_name="my_cv_updated.docx",
+            )
 
 st.divider()
-st.subheader("📈 Lịch sử chạy")
+st.subheader("📈 Run history")
 history = load_history(DEFAULT_HISTORY_PATH)
 if not history:
-    st.info("Chưa có lịch sử — chạy pipeline ít nhất một lần.")
+    st.info("No history yet — run the pipeline at least once.")
 else:
     df = pd.DataFrame(history)
     df["run"] = range(1, len(df) + 1)
     t1, t2, t3, t4 = st.columns(4)
-    t1.metric("Số lần", len(df))
-    t2.metric("Tổng chi phí", f"${df['cost_blended_usd'].sum():.4f}")
-    t3.metric("TB / lần", f"${df['cost_blended_usd'].mean():.4f}")
-    t4.metric("Token TB", f"{df['total_tokens'].mean():,.0f}")
+    t1.metric("Runs", len(df))
+    t2.metric("Total cost", f"${df['cost_blended_usd'].sum():.4f}")
+    t3.metric("Avg / run", f"${df['cost_blended_usd'].mean():.4f}")
+    t4.metric("Avg tokens", f"{df['total_tokens'].mean():,.0f}")
     st.bar_chart(df.set_index("run")[["cost_blended_usd"]])
