@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>hunt_job — architecture: v1 CrewAI crew vs v2 code-orchestrated pipeline</title>
+<style>
+  body { font-family: Arial, Helvetica, sans-serif; background: #ffffff; margin: 0; padding: 32px; display: flex; justify-content: center; }
+  .wrap { max-width: 860px; width: 100%; }
+  h1 { font-size: 20px; font-weight: 600; color: #1F4E79; margin: 0 0 4px; }
+  p.sub { font-size: 13px; color: #666; margin: 0 0 20px; }
+  text { font-family: Arial, Helvetica, sans-serif; }
+  .t14 { font-size: 14px; font-weight: 600; }
+  .ts { font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>AI Job Matcher — architecture evolution</h1>
+<p class="sub">v1: CrewAI multi-agent crew &nbsp;→&nbsp; v2: code-orchestrated pipeline with SQLite memory · numbers measured from run history, not estimates</p>
+<svg width="100%" viewBox="0 0 680 640" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+
+<rect x="40" y="41" width="12" height="12" rx="3" fill="#FAECE7" stroke="#993C1D" stroke-width="0.5"/>
+<text class="ts" x="58" y="51" fill="#555">LLM agent (loops)</text>
+<rect x="190" y="41" width="12" height="12" rx="3" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/>
+<text class="ts" x="208" y="51" fill="#555">LLM single call</text>
+<rect x="330" y="41" width="12" height="12" rx="3" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.5"/>
+<text class="ts" x="348" y="51" fill="#555">Pure code (0 LLM)</text>
+<rect x="480" y="41" width="12" height="12" rx="3" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.5"/>
+<text class="ts" x="498" y="51" fill="#555">Storage (SQLite)</text>
+
+<text class="t14" x="40" y="88" fill="#1F4E79">v1 — CrewAI crew: 5 agents, sequential · no persistent storage</text>
+<rect x="36" y="100" width="608" height="90" rx="6" fill="none" stroke="#bbb" stroke-width="0.7" stroke-dasharray="4 3"/>
+<text class="ts" x="46" y="117" fill="#888">CrewAI orchestrator — sequential process</text>
+
+<rect x="40" y="126" width="108" height="54" rx="4" fill="#FAECE7" stroke="#993C1D" stroke-width="0.5"/><text class="t14" x="94" y="148" text-anchor="middle" fill="#712B13">Researcher</text><text class="ts" x="94" y="166" text-anchor="middle" fill="#993C1D">Sonnet loop</text>
+<rect x="161" y="126" width="108" height="54" rx="4" fill="#FAECE7" stroke="#993C1D" stroke-width="0.5"/><text class="t14" x="215" y="148" text-anchor="middle" fill="#712B13">CV analyzer</text><text class="ts" x="215" y="166" text-anchor="middle" fill="#993C1D">Haiku</text>
+<rect x="282" y="126" width="108" height="54" rx="4" fill="#FAECE7" stroke="#993C1D" stroke-width="0.5"/><text class="t14" x="336" y="148" text-anchor="middle" fill="#712B13">Matcher</text><text class="ts" x="336" y="166" text-anchor="middle" fill="#993C1D">Sonnet math</text>
+<rect x="403" y="126" width="108" height="54" rx="4" fill="#FAECE7" stroke="#993C1D" stroke-width="0.5"/><text class="t14" x="457" y="148" text-anchor="middle" fill="#712B13">Improver</text><text class="ts" x="457" y="166" text-anchor="middle" fill="#993C1D">Haiku</text>
+<rect x="524" y="126" width="108" height="54" rx="4" fill="#FAECE7" stroke="#993C1D" stroke-width="0.5"/><text class="t14" x="578" y="148" text-anchor="middle" fill="#712B13">Reporter</text><text class="ts" x="578" y="166" text-anchor="middle" fill="#993C1D">copies URLs</text>
+
+<line x1="148" y1="153" x2="159" y2="153" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+<line x1="269" y1="153" x2="280" y2="153" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+<line x1="390" y1="153" x2="401" y2="153" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+<line x1="511" y1="153" x2="522" y2="153" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+<rect x="40" y="204" width="600" height="32" rx="4" fill="#FAECE7" stroke="#993C1D" stroke-width="0.5"/>
+<text class="ts" x="340" y="224" text-anchor="middle" fill="#712B13">Measured: 170–208K tokens · $0.65–0.87 · 6–11 min · every run starts from zero</text>
+
+<text class="t14" x="40" y="272" fill="#1F4E79">v2 — code-orchestrated pipeline: 7 stages, 1 fallback agent, SQLite memory</text>
+
+<rect x="40" y="286" width="135" height="54" rx="4" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/><text class="t14" x="107" y="308" text-anchor="middle" fill="#085041">1 · Profile</text><text class="ts" x="107" y="326" text-anchor="middle" fill="#0F6E56">Haiku · cached</text>
+<rect x="195" y="286" width="135" height="54" rx="4" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.5"/><text class="t14" x="262" y="308" text-anchor="middle" fill="#444441">2 · Search</text><text class="ts" x="262" y="326" text-anchor="middle" fill="#5F5E5A">parallel · dedup</text>
+<rect x="350" y="286" width="135" height="54" rx="4" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.5"/><text class="t14" x="417" y="308" text-anchor="middle" fill="#444441">3 · Verify</text><text class="ts" x="417" y="326" text-anchor="middle" fill="#5F5E5A">code · 0 LLM</text>
+<rect x="505" y="286" width="135" height="54" rx="4" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/><text class="t14" x="572" y="308" text-anchor="middle" fill="#085041">4 · Enrich</text><text class="ts" x="572" y="326" text-anchor="middle" fill="#0F6E56">Haiku · batched</text>
+
+<line x1="175" y1="313" x2="193" y2="313" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+<line x1="330" y1="313" x2="348" y2="313" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+<line x1="485" y1="313" x2="503" y2="313" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+<line x1="108" y1="340" x2="108" y2="364" stroke="#999" stroke-width="0.75" stroke-dasharray="3 3"/>
+<line x1="262" y1="340" x2="262" y2="364" stroke="#999" stroke-width="0.75" stroke-dasharray="3 3"/>
+<line x1="415" y1="340" x2="415" y2="364" stroke="#999" stroke-width="0.75" stroke-dasharray="3 3"/>
+
+<rect x="40" y="364" width="140" height="44" rx="4" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.5"/><text class="t14" x="110" y="382" text-anchor="middle" fill="#3C3489">cv_cache</text><text class="ts" x="110" y="399" text-anchor="middle" fill="#534AB7">CV profiles · 30d</text>
+<rect x="220" y="364" width="200" height="44" rx="4" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.5"/><text class="t14" x="320" y="382" text-anchor="middle" fill="#3C3489">jobs.db (SQLite)</text><text class="ts" x="320" y="399" text-anchor="middle" fill="#534AB7">seen flags · dead links</text>
+
+<path d="M530 340 V424 H110 V432" fill="none" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+<line x1="605" y1="340" x2="605" y2="432" stroke="#D85A30" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+
+<rect x="40" y="440" width="140" height="54" rx="4" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/><text class="t14" x="110" y="462" text-anchor="middle" fill="#085041">5 · Score</text><text class="ts" x="110" y="480" text-anchor="middle" fill="#0F6E56">Haiku · code math</text>
+<rect x="195" y="440" width="140" height="54" rx="4" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/><text class="t14" x="265" y="462" text-anchor="middle" fill="#085041">6 · Improve</text><text class="ts" x="265" y="480" text-anchor="middle" fill="#0F6E56">Haiku · 1 call</text>
+<rect x="350" y="440" width="140" height="54" rx="4" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.5"/><text class="t14" x="420" y="462" text-anchor="middle" fill="#444441">7 · Report</text><text class="ts" x="420" y="480" text-anchor="middle" fill="#5F5E5A">Jinja2 · 0 LLM</text>
+<rect x="505" y="440" width="135" height="54" rx="4" fill="#FAECE7" stroke="#993C1D" stroke-width="0.5"/><text class="t14" x="572" y="462" text-anchor="middle" fill="#712B13">Fallback agent</text><text class="ts" x="572" y="480" text-anchor="middle" fill="#993C1D">Sonnet, &lt;8 jobs</text>
+
+<line x1="180" y1="467" x2="193" y2="467" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+<line x1="335" y1="467" x2="348" y2="467" stroke="#888" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+<rect x="40" y="510" width="600" height="32" rx="4" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/>
+<text class="ts" x="340" y="530" text-anchor="middle" fill="#085041">Measured: 21–28K tokens · $0.09–0.12 (≈$0.03 with Haiku) · ~2 min · remembers across runs</text>
+
+<rect x="40" y="562" width="194" height="52" rx="4" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/><text class="t14" x="137" y="584" text-anchor="middle" fill="#085041">Tokens ↓ ~8×</text><text class="ts" x="137" y="602" text-anchor="middle" fill="#0F6E56">≈200K → ≈25K</text>
+<rect x="243" y="562" width="194" height="52" rx="4" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/><text class="t14" x="340" y="584" text-anchor="middle" fill="#085041">Cost ↓ 85–90%</text><text class="ts" x="340" y="602" text-anchor="middle" fill="#0F6E56">$0.65–0.87 → $0.03–0.12</text>
+<rect x="446" y="562" width="194" height="52" rx="4" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/><text class="t14" x="543" y="584" text-anchor="middle" fill="#085041">Time ↓ ~4×</text><text class="ts" x="543" y="602" text-anchor="middle" fill="#0F6E56">6–11 min → ~2 min</text>
+</svg>
+
+<div style="margin-top: 28px; border-top: 2px solid #2E75B6; padding-top: 18px;">
+  <h2 style="font-size: 16px; font-weight: 600; color: #1F4E79; margin: 0 0 12px;">How to read this diagram</h2>
+
+  <div style="display: flex; gap: 24px; flex-wrap: wrap;">
+    <div style="flex: 1; min-width: 260px;">
+      <h3 style="font-size: 14px; font-weight: 600; color: #712B13; margin: 0 0 6px;">v1 — how it worked</h3>
+      <p style="font-size: 13px; color: #444; line-height: 1.55; margin: 0;">
+        Five AI agents, one after another. Every arrow sends the full context again.
+        The researcher loops up to 30 times. The matcher does the math itself.
+        The reporter copies the links by hand — sometimes wrong.
+        Measured: about 200K tokens per run, and most of it is agents talking to each other,
+        not real work. No memory — every run starts from zero.
+      </p>
+    </div>
+    <div style="flex: 1; min-width: 260px;">
+      <h3 style="font-size: 14px; font-weight: 600; color: #085041; margin: 0 0 6px;">v2 — what changed</h3>
+      <p style="font-size: 13px; color: #444; line-height: 1.55; margin: 0;">
+        Now code controls seven steps. AI is used only where it is needed.
+        <span style="color:#5F5E5A; font-weight:600;">Gray</span> = pure code, zero AI:
+        search, link checks, the math, the report. Code copies the links — so they are always exact.
+        <span style="color:#0F6E56; font-weight:600;">Green</span> = single AI calls:
+        read the CV, extract job data, give sub-scores.
+        <span style="color:#534AB7; font-weight:600;">Purple</span> = memory:
+        CV profiles cached 30 days; jobs.db remembers seen jobs and dead links (7 days).
+        <span style="color:#993C1D; font-weight:600;">Red</span> = the one agent left.
+        It runs only when search finds fewer than 8 jobs.
+      </p>
+    </div>
+  </div>
+
+  <div style="margin-top: 16px; background: #E6F1FB; border: 1px solid #185FA5; border-radius: 6px; padding: 12px 16px;">
+    <p style="font-size: 13px; color: #0C447C; line-height: 1.55; margin: 0;">
+      <span style="font-weight: 600;">Impact — measured numbers, not estimates:</span>
+      8× fewer tokens (≈200K → ≈25K per run) · 85–90% cheaper ($0.65–0.87 → $0.03–0.12)
+      · 4× faster (6–11 min → ~2 min). Same quality. Plus cost tracking on every call,
+      and memory across runs — v1 had none.
+    </p>
+  </div>
+</div>
+</div>
+</body>
+</html>

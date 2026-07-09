@@ -1,7 +1,7 @@
 [project]
 name = "hunt_job"
 version = "0.1.0"
-description = "AI Job Matcher Agent using CrewAI 2026"
+description = "AI Job Matcher — code-orchestrated CV-to-job matching pipeline"
 authors = [{ name = "Diep Trinh", email = "ngocdiep04112002@gmail.com" }]
 requires-python = ">=3.10,<3.14"
 dependencies = [

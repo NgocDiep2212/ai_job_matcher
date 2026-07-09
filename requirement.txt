@@ -9,4 +9,4 @@ sentence-transformers
 chromadb
 playwright
 langchain-community
-langchain-openai  # fallback nếu cần
+langchain-openai  # fallback if needed
