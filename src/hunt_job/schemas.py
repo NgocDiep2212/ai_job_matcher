@@ -111,6 +111,16 @@ class MatchedJob(BaseModel):
     match_reason: str = ""
     top_missing_skill: str = "None"
     matched_skills: List[str] = Field(default_factory=list)  # subset of job.required_skills the candidate has
+    # Raw LLM sub-scores, carried through from JobScore for trace/eval inspection —
+    # report.py never renders these; compute_match already folded them into
+    # match_score/apply_probability. Kept here so a trace dump or a ranking eval
+    # can see *why* a job scored the way it did without re-plumbing a second
+    # return value through score_jobs' callers.
+    skill_overlap: int = 0
+    role_fit: int = 0
+    preference_alignment: int = 0
+    hard_skill_gaps: int = 0
+    soft_mismatches: int = 0
 
 
 class RewrittenBullet(BaseModel):

@@ -189,6 +189,11 @@ def score_jobs(
                 match_reason=score.match_reason,
                 top_missing_skill=score.top_missing_skill or "None",
                 matched_skills=matched_skills,
+                skill_overlap=score.skill_overlap,
+                role_fit=score.role_fit,
+                preference_alignment=score.preference_alignment,
+                hard_skill_gaps=score.hard_skill_gaps,
+                soft_mismatches=score.soft_mismatches,
             ))
 
     matched.sort(key=lambda m: m.match_score, reverse=True)

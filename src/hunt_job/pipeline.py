@@ -34,6 +34,7 @@ from hunt_job.utils import jobs_store
 from hunt_job.utils.cv_parser import validate_cv_text
 from hunt_job.utils.llm_client import LLMUsage
 from hunt_job.utils.pipeline_tracker import PIPELINE_STAGE_COUNT, write_pipeline_status
+from hunt_job.utils.trace import build_trace, save_trace
 
 
 @dataclass
@@ -152,8 +153,8 @@ def run_pipeline(
     candidates = _verified_candidates(outcome.candidates)
     _tlog(f"  {len(candidates)} candidates with live, trusted links")
 
-    candidates = search.rank_by_title_relevance(candidates, cv_profile)
-    candidates = candidates[: cfg.max_candidates_to_enrich]
+    ranked_candidates = search.rank_by_title_relevance(candidates, cv_profile)
+    candidates = ranked_candidates[: cfg.max_candidates_to_enrich]
     _tlog(f"  enriching top {len(candidates)} by title relevance")
 
     # Stage 4 — enrich
@@ -242,6 +243,28 @@ def run_pipeline(
     _log_stage_usage(result.usages)
     _tlog(f"done: {len(matched)} matched jobs, {total_tokens:,} tokens, "
           f"{result.elapsed_seconds:.1f}s")
+
+    try:
+        trace = build_trace(
+            location=location,
+            job_preferences=job_preferences,
+            config_summary=cfg.summary(),
+            profile=cv_profile,
+            queries=queries,
+            candidates=ranked_candidates,
+            enriched_count=len(candidates),
+            jobs=jobs,
+            scored=scored,
+            selection_audit=audit,
+            matched=matched,
+            weak_fallback=weak_fallback,
+            errors=result.errors,
+            elapsed_seconds=result.elapsed_seconds,
+        )
+        save_trace(trace)
+    except Exception as exc:
+        result.errors.append(f"trace: {exc}")
+
     return result
 
 

@@ -93,6 +93,7 @@ class SearchCandidate:
     seen_before: bool = False   # already recorded alive in a previous run
     page_text: str = ""         # filled by the enrich step
     link_verified: bool = True  # False when the board blocked verification (403/999/…)
+    relevance_score: int = 0    # set by rank_by_title_relevance; kept for trace/debug
 
 
 @dataclass
@@ -274,11 +275,9 @@ def rank_by_title_relevance(
     candidates: list[SearchCandidate], profile: CVProfile
 ) -> list[SearchCandidate]:
     """Prefer postings whose title/snippet align with primary target titles."""
-    return sorted(
-        candidates,
-        key=lambda c: title_relevance(f"{c.title} {c.snippet}", profile),
-        reverse=True,
-    )
+    for c in candidates:
+        c.relevance_score = title_relevance(f"{c.title} {c.snippet}", profile)
+    return sorted(candidates, key=lambda c: c.relevance_score, reverse=True)
 
 
 def _serper_search(query: str) -> tuple[list[SearchCandidate], str | None]:

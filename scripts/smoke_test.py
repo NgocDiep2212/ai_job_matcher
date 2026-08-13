@@ -136,6 +136,20 @@ check("relevance: over-senior penalized for junior", score_senior < score_regula
 check("relevance: intern penalized for mid", score_intern < score_regular)
 check("relevance: fresher penalized for mid", score_fresher < score_regular)
 
+# rank_by_title_relevance must stamp relevance_score onto each candidate (trace/eval
+# reads this field — verify it isn't silently left at the dataclass default of 0).
+from hunt_job.steps.search import SearchCandidate as _SC, rank_by_title_relevance
+
+_ranked = rank_by_title_relevance(
+    [
+        _SC(url="https://x/1", title="Java Backend Developer"),
+        _SC(url="https://x/2", title="AI Engineer at Acme"),
+    ],
+    junior_profile,
+)
+check("rank: sorted descending by relevance_score", _ranked[0].relevance_score >= _ranked[1].relevance_score)
+check("rank: on-title candidate scored above off-title", _ranked[0].title == "AI Engineer at Acme")
+
 # ── report: skill frequency uses LLM-judged matched_skills (not string alias) ──
 from hunt_job.steps.report import _skill_frequency_rows
 from hunt_job.schemas import JobItem as _JobItem, MatchedJob as _MatchedJob
@@ -347,6 +361,32 @@ check("drop: llm closed on real page", not should_keep_as_open(llm_closed, real_
 tool_names = {t.name for t in FALLBACK_SEARCH_TOOLS}
 check("fallback tools include web_search", "web_search" in tool_names)
 check("fallback tools include job_search", "job_search" in tool_names)
+
+# ── trace: full-run JSON dump used by eval/debugging (build only, no I/O) ─────
+import json as _json
+
+from hunt_job.utils.trace import build_trace
+
+_trace = build_trace(
+    location="Ho Chi Minh City, Vietnam",
+    job_preferences="Remote only",
+    config_summary="queries=16 enrich<=30",
+    profile=profile,
+    queries=["site:itviec.com AI Engineer"],
+    candidates=_ranked,
+    enriched_count=1,
+    jobs=jobs,
+    scored=matched,
+    selection_audit={"scored": 2, "kept_strong": 2, "dropped": 0, "returned": 2, "min_score": 50, "target": 10},
+    matched=matched,
+    weak_fallback=False,
+    errors=[],
+    elapsed_seconds=12.3,
+)
+check("trace: is JSON-serializable", bool(_json.dumps(_trace)))
+check("trace: candidates carry sent_to_enrich flag", _trace["search"]["candidates"][0]["sent_to_enrich"] is True)
+check("trace: scores carry sub-scores (skill_overlap present)", "skill_overlap" in _trace["scores"][0])
+check("trace: selection includes weak_fallback", _trace["selection"]["weak_fallback"] is False)
 
 print()
 if failures:
