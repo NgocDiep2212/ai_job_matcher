@@ -49,6 +49,38 @@ score4 = JobScore(index=0, skill_overlap=0, role_fit=0, preference_alignment=0,
 _, p4 = compute_match(score4)
 check("prob floor at 0", p4 == 0)
 
+# ── match: score_jobs guards (extracted so they're testable without an LLM call) ──
+from hunt_job.schemas import JobItem as _GuardJobItem
+from hunt_job.steps.match import apply_low_confidence_cap, filter_verbatim_matched_skills
+from hunt_job import settings as _settings_mod
+
+_cap = _settings_mod.settings.min_match_score - 1
+
+# empty required_skills AND empty company (blocked/empty page) -> capped below min_match_score,
+# even if the LLM's title-only judgment scored it as a strong match.
+blocked_job = _GuardJobItem(title="X", company="", required_skills=[])
+capped_score, capped_prob = apply_low_confidence_cap(blocked_job, match_score=85, apply_prob=80)
+check("low-confidence cap: blocked page score capped", capped_score == _cap)
+check("low-confidence cap: blocked page prob capped", capped_prob == _cap)
+
+# real company present -> no cap, even with empty required_skills
+company_only_job = _GuardJobItem(title="X", company="Acme", required_skills=[])
+uncapped_score, uncapped_prob = apply_low_confidence_cap(company_only_job, match_score=85, apply_prob=80)
+check("low-confidence cap: company present -> untouched", uncapped_score == 85 and uncapped_prob == 80)
+
+# real required_skills present -> no cap, even with empty company
+skills_only_job = _GuardJobItem(title="X", company="", required_skills=["Python"])
+uncapped2_score, uncapped2_prob = apply_low_confidence_cap(skills_only_job, match_score=85, apply_prob=80)
+check("low-confidence cap: skills present -> untouched", uncapped2_score == 85 and uncapped2_prob == 80)
+
+# matched_skills guard: only verbatim (case-insensitive) subset of required_skills survives —
+# an LLM inventing a skill not in the posting must not leak into the report.
+guard_job = _GuardJobItem(title="X", company="Acme", required_skills=["Python", "LangChain"])
+filtered = filter_verbatim_matched_skills(guard_job, ["python", "Kubernetes", "LangChain "])
+check("matched_skills guard: case-insensitive verbatim kept", "python" in filtered and "LangChain " in filtered)
+check("matched_skills guard: invented skill dropped", "Kubernetes" not in filtered)
+check("matched_skills guard: kept exactly the 2 real matches", len(filtered) == 2)
+
 # ── search: query planner ─────────────────────────────────────────────────────
 from hunt_job.schemas import CVProfile
 from hunt_job.steps.search import plan_queries, _detect_region

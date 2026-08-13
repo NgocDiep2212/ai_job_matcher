@@ -131,6 +131,28 @@ def compute_match(score: JobScore) -> tuple[int, int]:
     return match, int(prob)
 
 
+def apply_low_confidence_cap(job: JobItem, match_score: int, apply_prob: int) -> tuple[int, int]:
+    """Cap scores for a job where enrich extracted nothing beyond the search
+    title (no required_skills AND no company — usually a blocked/empty page).
+
+    Without this, a title-only role_fit could push a data-free posting past
+    the strong-match bar and it would misleadingly look like a confident
+    70%+ match in the report. Leaves the score untouched otherwise.
+    """
+    if job.required_skills or job.company:
+        return match_score, apply_prob
+    cap = settings_mod.settings.min_match_score - 1
+    return min(match_score, cap), min(apply_prob, cap)
+
+
+def filter_verbatim_matched_skills(job: JobItem, matched_skills: list[str]) -> list[str]:
+    """Guard against the LLM inventing skills that weren't in the job's
+    required_skills list — keep only verbatim (case-insensitive) matches.
+    """
+    required_lower = {s.strip().lower() for s in job.required_skills}
+    return [s for s in matched_skills if s.strip().lower() in required_lower]
+
+
 def score_jobs(
     jobs: list[JobItem],
     profile: CVProfile,
@@ -165,23 +187,8 @@ def score_jobs(
                 continue
             match_score, apply_prob = compute_match(score)
             job = batch[score.index]
-            # A job with no extracted skills AND no company means enrich found
-            # almost nothing beyond the search title (blocked/empty page). Don't
-            # let a title-only role_fit alone push this past the strong-match
-            # bar — cap it below min_match_score so select_top_matches's
-            # existing weak-fallback path (with its warning note) handles it
-            # honestly instead of presenting a data-free job as a solid match.
-            if not job.required_skills and not job.company:
-                cap = settings_mod.settings.min_match_score - 1
-                match_score = min(match_score, cap)
-                apply_prob = min(apply_prob, cap)
-            # Guard against the LLM inventing skills that weren't in the job's
-            # required_skills list — keep only verbatim (case-insensitive) matches.
-            required_lower = {s.strip().lower() for s in job.required_skills}
-            matched_skills = [
-                s for s in score.matched_skills
-                if s.strip().lower() in required_lower
-            ]
+            match_score, apply_prob = apply_low_confidence_cap(job, match_score, apply_prob)
+            matched_skills = filter_verbatim_matched_skills(job, score.matched_skills)
             matched.append(MatchedJob(
                 job=job,
                 match_score=match_score,
