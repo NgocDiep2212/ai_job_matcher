@@ -420,6 +420,135 @@ check("trace: candidates carry sent_to_enrich flag", _trace["search"]["candidate
 check("trace: scores carry sub-scores (skill_overlap present)", "skill_overlap" in _trace["scores"][0])
 check("trace: selection includes weak_fallback", _trace["selection"]["weak_fallback"] is False)
 
+# ── fault injection: LLM/proxy failures must degrade gracefully, not crash ────
+# All litellm/chat_model calls below are mocked — no network, no API cost.
+# These exercise error paths a normal run almost never hits (a real proxy
+# rejecting "thinking", a malformed JSON reply, a batch call raising outright)
+# but that we've now hit for real (see pipeline.log 401s during Bước 0/1
+# testing) — worth locking down since nothing else in this suite reaches them.
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from hunt_job.schemas import EnrichedJobList, JobScoreList
+from hunt_job.steps.enrich import extract_jobs as _extract_jobs
+from hunt_job.steps.match import score_jobs as _score_jobs
+from hunt_job.utils import llm_client as _llm_client
+
+
+def _fake_llm_response(content: str) -> SimpleNamespace:
+    usage = SimpleNamespace(
+        prompt_tokens=10, completion_tokens=10,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=0),
+    )
+    message = SimpleNamespace(content=content)
+    choice = SimpleNamespace(message=message, finish_reason="stop")
+    return SimpleNamespace(choices=[choice], usage=usage)
+
+
+# chat(): a proxy rejecting the "thinking" param must retry once without it —
+# this is the exact shape of a real error already seen from this project's proxy.
+with patch("litellm.completion", side_effect=[
+    Exception("proxy_api_error: thinking type not supported"),
+    _fake_llm_response("hello"),
+]) as _mock_completion:
+    _text, _usage = _llm_client.chat("prompt", stage="ft_thinking_retry")
+    check("chat: thinking-rejection retries and recovers", _text == "hello")
+    check("chat: thinking-rejection makes exactly 2 calls", _mock_completion.call_count == 2)
+    check(
+        "chat: retry call drops the 'thinking' kwarg",
+        "thinking" not in _mock_completion.call_args_list[1].kwargs,
+    )
+
+# chat(): if the retry ALSO fails, the caller must still see an exception,
+# not a silent None/empty result.
+with patch("litellm.completion", side_effect=[
+    Exception("thinking type not supported"),
+    Exception("thinking type not supported (still)"),
+]):
+    _raised = False
+    try:
+        _llm_client.chat("prompt", stage="ft_thinking_double_fail")
+    except Exception:
+        _raised = True
+    check("chat: both thinking attempts failing still raises", _raised)
+
+# chat(): a non-"thinking" error (auth, quota, ...) must raise immediately —
+# no wasted retry call, matching real 401s seen from the proxy during testing.
+with patch("litellm.completion", side_effect=[
+    Exception("401 authentication_error: invalid x-api-key"),
+    _fake_llm_response("should never be reached"),
+]) as _mock_completion2:
+    _raised = False
+    try:
+        _llm_client.chat("prompt", stage="ft_auth_error")
+    except Exception:
+        _raised = True
+    check("chat: non-thinking error raises without retry", _raised)
+    check("chat: non-thinking error makes exactly 1 call", _mock_completion2.call_count == 1)
+
+# chat_model(): malformed JSON on the first attempt gets exactly one repair
+# retry before giving up — mirrors the JSON-repair retry documented in
+# llm_client.chat_model / ARCHITECTURE.md.
+with patch("litellm.completion", side_effect=[
+    _fake_llm_response("not json at all, sorry"),
+    _fake_llm_response('{"scores": []}'),
+]) as _mock_completion3:
+    _result, _usages = _llm_client.chat_model("prompt", JobScoreList, stage="ft_json_repair")
+    check("chat_model: recovers via one repair retry", _result.scores == [])
+    check("chat_model: repair retry makes exactly 2 calls", _mock_completion3.call_count == 2)
+    check("chat_model: usages list has one entry per call", len(_usages) == 2)
+
+# chat_model(): malformed JSON on BOTH attempts must raise, not return a
+# half-built/empty model silently.
+with patch("litellm.completion", side_effect=[
+    _fake_llm_response("still not json"),
+    _fake_llm_response("still not json after repair either"),
+]):
+    _raised = False
+    try:
+        _llm_client.chat_model("prompt", JobScoreList, stage="ft_json_repair_fail")
+    except Exception:
+        _raised = True
+    check("chat_model: repair retry also failing raises", _raised)
+
+# enrich.extract_jobs(): one batch's chat_model call raising must not crash
+# the whole extraction — it should skip that batch and keep going.
+_ft_batch_size = _settings_mod.settings.enrich_jobs_per_llm_call
+_ft_candidates = [
+    _SC(url=f"https://itviec.com/ft/{i}", title=f"Job {i}", snippet="", page_text="Some real job text.")
+    for i in range(_ft_batch_size + 1)  # forces exactly 2 batches
+]
+with patch(
+    "hunt_job.steps.enrich.chat_model",
+    side_effect=[
+        Exception("proxy_api_error: simulated batch failure"),
+        (EnrichedJobList(jobs=[EnrichedJobEntry(index=0, title="Recovered Job", company="Acme", is_open_posting=True)]), []),
+    ],
+) as _mock_chat_model_enrich:
+    _ft_jobs, _ft_usages = _extract_jobs(_ft_candidates, "No specific preferences")
+    check("enrich: failing batch is skipped without crashing", _mock_chat_model_enrich.call_count == 2)
+    check("enrich: surviving batch's job still comes through", any(j.title == "Recovered Job" for j in _ft_jobs))
+    check("enrich: failed batch contributes zero jobs (not a crash placeholder)", len(_ft_jobs) == 1)
+
+# match.score_jobs(): same contract — one batch failing must not lose the
+# jobs scored in other batches.
+_ft_score_batch_size = _settings_mod.settings.score_jobs_per_llm_call
+_ft_jobs_to_score = [
+    _GuardJobItem(title=f"Job {i}", company="Acme", required_skills=["Python"])
+    for i in range(_ft_score_batch_size + 1)  # forces exactly 2 batches
+]
+with patch(
+    "hunt_job.steps.match.chat_model",
+    side_effect=[
+        Exception("proxy_api_error: simulated batch failure"),
+        (JobScoreList(scores=[JobScore(index=0, skill_overlap=80, role_fit=80, preference_alignment=80)]), []),
+    ],
+) as _mock_chat_model_score:
+    _ft_scored, _ft_score_usages = _score_jobs(_ft_jobs_to_score, profile, "No specific preferences")
+    check("score_jobs: failing batch is skipped without crashing", _mock_chat_model_score.call_count == 2)
+    check("score_jobs: surviving batch's score still comes through", len(_ft_scored) == 1)
+
 print()
 if failures:
     print(f"{len(failures)} FAILURES: {failures}")
