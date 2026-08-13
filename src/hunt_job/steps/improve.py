@@ -71,4 +71,4 @@ def suggest_improvements(
         .replace("{profile}", profile.to_prompt_block())
         .replace("{jobs}", jobs_text)
     )
-    return chat_model(prompt, ImproveSuggestions, model=MODEL_CHEAP, max_tokens=2000)
+    return chat_model(prompt, ImproveSuggestions, model=MODEL_CHEAP, max_tokens=2000, stage="improve")

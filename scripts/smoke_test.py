@@ -79,14 +79,39 @@ check("region: singapore", _detect_region("Singapore") == "singapore")
 check("region: global fallback", _detect_region("Berlin, Germany") == "global")
 
 # _title_keywords strips generic suffixes
-from hunt_job.steps.search import _title_keywords
+from hunt_job.steps.search import _needs_keyword_mode, _searchable_title, _title_keywords
 check("keywords: strips 'Engineer'", "engineer" not in _title_keywords("AI Automation Engineer").lower())
 check("keywords: keeps 'AI Automation'", "AI Automation" in _title_keywords("AI Automation Engineer"))
 check("keywords: LLM Application", _title_keywords("LLM Application Engineer") == "LLM Application")
+check("searchable: strips paren+amp", _searchable_title("AI Engineer (Chatbot & RAG)") == "AI Engineer")
+check("needs_kw: paren title", _needs_keyword_mode("AI Engineer (Chatbot & RAG)"))
+check("needs_kw: short clean title false", not _needs_keyword_mode("AI Engineer"))
+
+complex_profile = CVProfile(
+    domain="AI Engineering",
+    title_groups=["AI Engineer (Chatbot & RAG)", "LLM Application Engineer"],
+    skills={"AI": ["LangChain", "RAG"]},
+)
+complex_queries = plan_queries(complex_profile, "Ho Chi Minh City, Vietnam")
+check(
+    "complex title: no quoted parenthetical",
+    not any("(Chatbot" in q or "Chatbot & RAG" in q for q in complex_queries),
+)
+vnw_complex = [q for q in complex_queries if "vietnamworks" in q]
+check("complex title: vietnamworks keyword mode", bool(vnw_complex) and all('"' not in q for q in vnw_complex))
 
 mk_profile = CVProfile(domain="Digital Marketing", title_groups=["SEO Specialist"])
 mk_queries = plan_queries(mk_profile, "Hanoi, Vietnam")
 check("planner: non-tech skips itviec", not any("itviec" in q for q in mk_queries))
+
+# ── quality / sonnet fallback threshold ───────────────────────────────────────
+from hunt_job.pipeline import needs_quality_fallback
+from hunt_job.steps.match import needs_sonnet_fallback
+
+check("quality fallback: 2 matched triggers", needs_quality_fallback(2))
+check("quality fallback: 5 matched skips", not needs_quality_fallback(5))
+check("quality fallback: 0 matched triggers", needs_quality_fallback(0))
+check("sonnet fallback same gate", needs_sonnet_fallback(4) and not needs_sonnet_fallback(5))
 
 # ── title_relevance: seniority penalties ──────────────────────────────────────
 from hunt_job.steps.search import title_relevance
@@ -178,6 +203,56 @@ check("report: exec summary", "Senior AI engineer" in md)
 check("report: action plan", "1. Apply to Acme" in md)
 check("report: challenges section", "Scaling RAG" in md)
 check("report: notes", "Links were verified" in md)
+
+# empty company / no challenges polish
+empty_md = build_report(
+    [MatchedJob(
+        job=JobItem(title="X", company="", link="https://itviec.com/job/x", link_verified=True),
+        match_score=60, apply_probability=55,
+    )],
+    profile,
+    ImproveSuggestions(executive_summary="Thin."),
+)
+check("report: empty company is em dash", "| X | — |" in empty_md)
+check(
+    "report: empty challenges note",
+    "No challenge details extracted" in empty_md,
+)
+
+# ── select_top_matches: filter + rank + cap (auditable) ───────────────────────
+from hunt_job.steps.match import select_top_matches
+
+_sel = [
+    MatchedJob(
+        job=JobItem(title=f"J{i}", company="C", link=f"https://itviec.com/sel/{i}"),
+        match_score=score,
+    )
+    for i, score in enumerate([80, 55, 40, 30, 70])
+]
+picked, weak, audit = select_top_matches(_sel, min_score=50, target=3)
+check("select: no weak fallback when strong exist", weak is False)
+check("select: only scores >=50", all(m.match_score >= 50 for m in picked))
+check("select: capped to target 3", len(picked) == 3)
+check("select: sorted desc", picked[0].match_score >= picked[-1].match_score)
+check("select: audit dropped count", audit["dropped"] == 2)
+
+weak_only = [
+    MatchedJob(
+        job=JobItem(title="W", company="C", link="https://itviec.com/w"),
+        match_score=40,
+    )
+]
+picked_w, weak_w, _ = select_top_matches(weak_only, min_score=50, target=10, weak_count=2)
+check("select: weak fallback when none strong", weak_w is True)
+check("select: weak returns the best below bar", len(picked_w) == 1)
+
+# ── settings: weights must sum to 1 ───────────────────────────────────────────
+from hunt_job.settings import load_settings
+
+cfg = load_settings()
+check("settings: default queries >= 12", cfg.max_queries >= 12)
+check("settings: weights sum ~1", abs(cfg.weight_skill + cfg.weight_role + cfg.weight_preference - 1.0) < 1e-6)
+check("settings: summary non-empty", "queries=" in cfg.summary())
 
 # ── jobs_store: dedup + dead-link cache ───────────────────────────────────────
 from hunt_job.utils import jobs_store

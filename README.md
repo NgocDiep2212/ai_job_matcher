@@ -10,18 +10,20 @@ For design details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Features
 
-- **7-stage pipeline** — profile → search → verify → enrich → score → improve → report
+- **6-stage pipeline** — profile → search → verify → enrich → score → improve+report
 - **Single-call CV profile** — skills matrix, level, title groups, strengths/gaps (cached by CV hash + prompt version, TTL 30 days)
 - **Parallel search** — deterministic `site:` query planner, concurrent Serper requests
 - **Code-side link verification** — parallel HTTP checks, no LLM; dead-link cache in SQLite
 - **Real-page extraction** — fetch posting HTML, Haiku extracts salary / skills / challenges from page text (batched, Pydantic-validated)
 - **Reliable scoring** — LLM emits sub-scores only; match % = `0.40·skill + 0.35·role + 0.25·preference` in code
+- **Low-confidence guard** — a job with no extracted skills/company can't be scored as a strong match just because its title matches; it's capped below `HJ_MIN_MATCH_SCORE` and correctly falls to the weak-match path instead of polluting the report
+- **JSON-repair retry** — every LLM call that returns structured data (profile/enrich/score/improve) gets one automatic repair retry on malformed JSON instead of crashing the run
 - **Template report** — Jinja2 from Pydantic models; apply URLs are never LLM-copied
-- **Fallback agent** — Sonnet researcher runs only when too few jobs are found
+- **Fallback agent** — Sonnet researcher runs only when too few jobs clear the match bar after scoring
 - **Jobs store** — SQLite cross-run URL dedup + dead-link memory
 - **Smart CV parse** — PDF text layer + Tesseract OCR for image/Canva PDFs
-- **Exact cost tracking** — per-call token usage by real model (not a blended estimate)
-- **Proxy support** — Anthropic-compatible proxies (e.g. gwai.cloud)
+- **Exact cost tracking** — per-call token usage by real model, broken down per pipeline stage in `outputs/pipeline.log`
+- **Proxy support** — Anthropic-compatible proxies; note some proxies don't honor `max_tokens` reliably (see [Common proxy issues](#common-proxy-issues))
 
 ---
 
@@ -61,18 +63,19 @@ CV text + location + preferences
   ▼
 [4] enrich    — parallel page fetch → batched Haiku field extraction (EnrichedJobList)
   │             (links attached by index in code — LLM never copies URLs)
-  ├── < 8 jobs? → [4b] fallback: Sonnet researcher finds more URLs (then verify + enrich)
   ▼
 [5] score     — batched Haiku sub-scores (skill / role / preference)
   │             → Match% = 0.40A + 0.35B + 0.25C in code; weak matches filtered
+  ├── matched < HJ_MIN_MATCHED_FOR_FALLBACK (5)? → [5b] fallback: Sonnet researcher
+  │    finds more URLs → same verify + enrich + score path → re-select top matches
   ▼
-[6] improve   — 1 Haiku call: rewritten bullets · missing skills · executive summary · action plan
-  │
+[6] improve + report — 1 Haiku call (rewritten bullets · missing skills · executive
+  │                     summary · action plan) then Jinja2 template (0 LLM)
   ▼
-[7] report    — Jinja2 template (0 LLM) → outputs/report.md + outputs/report.html
+outputs/report.md + outputs/report.html
 ```
 
-UI progress groups verify+enrich into one step, so the Streamlit sidebar shows **5 progress steps** for the **7 pipeline stages**.
+UI progress groups verify+enrich into one step, so the Streamlit sidebar shows **5 progress steps** for the **6 pipeline stages**.
 
 ---
 
@@ -82,14 +85,14 @@ UI progress groups verify+enrich into one step, so the Streamlit sidebar shows *
 hunt_job/
 ├── src/hunt_job/
 │   ├── steps/
-│   │   ├── profile.py           # Stage 1 — CV profile (Haiku, cached, v3 prompt)
+│   │   ├── profile.py           # Stage 1 — CV profile (Haiku, cached, v4 prompt)
 │   │   ├── search.py            # Stage 2 — query planner + parallel Serper
 │   │   ├── verify.py            # Stage 3 — parallel link check + trusted domains
 │   │   ├── enrich.py            # Stage 4 — page fetch + batched field extraction
-│   │   ├── research_fallback.py # Stage 4b — Sonnet gap-filler agent (only agent)
+│   │   ├── research_fallback.py # Stage 5b — Sonnet gap-filler agent (only agent, post-score)
 │   │   ├── match.py             # Stage 5 — LLM sub-scores, weighted math in code
-│   │   ├── improve.py           # Stage 6 — CV tips + report prose
-│   │   └── report.py            # Stage 7 — Jinja2 report (0 LLM)
+│   │   ├── improve.py           # Stage 6a — CV tips + report prose
+│   │   └── report.py            # Stage 6b — Jinja2 report (0 LLM)
 │   ├── tools/
 │   │   └── job_tools.py         # Serper search tool (fallback agent)
 │   ├── utils/
@@ -102,7 +105,7 @@ hunt_job/
 │   │   ├── pipeline_tracker.py  # Pipeline status for Streamlit
 │   │   ├── metrics.py           # Exact per-call token + cost accounting
 │   │   ├── api_errors.py        # Proxy quota / rate-limit user messages
-│   │   ├── proxy_client.py      # gwai User-Agent interceptor + throttle
+│   │   ├── proxy_client.py      # Proxy User-Agent interceptor + throttle (gwai needs this)
 │   │   └── json_parse.py        # Strip ```json fences, validate Pydantic models
 │   ├── pipeline.py              # Orchestrator: runs stages in order
 │   ├── schemas.py               # CVProfile · JobItem · EnrichedJobList · JobScore · …
@@ -185,6 +188,8 @@ SERPER_API_KEY=xxxxxxxxxxxx
 
 If the proxy does not expose Haiku, set both `MODEL` and `MODEL_CHEAP` to a model listed by `uv run python test_proxy.py`.
 
+No `ANTHROPIC_BASE_URL` at all (comment it out) routes straight to `api.anthropic.com` with your own key — worth trying first if a proxy's token/cost numbers ever look off, per [Common proxy issues](#common-proxy-issues).
+
 ---
 
 ## Run
@@ -239,33 +244,55 @@ uv run python scripts/html_to_cv_pdf.py <file.html> outputs/cv.pdf
 
 ---
 
-## Estimated cost
+## Measured cost (real runs, not an estimate)
 
-| Model | Stage | Est. / run |
-|---|---|---|
-| Claude Haiku | profile + enrich + score + improve | ~$0.005–0.015 |
-| Claude Sonnet | fallback researcher (only when short on jobs) | $0 or ~$0.02–0.04 |
-| **Total** | | **~$0.01–0.05** (cheaper on CV cache hit) |
+Numbers below are from actual logged runs in `outputs/run_history.jsonl` / `pipeline.log`, one CV, ~16 search queries, ~30 pages enriched, cache miss:
 
-Compared with the old 5-agent design (~$0.05–0.10/run): link verification and report rendering no longer use an LLM, and Sonnet runs only when needed.
+| Version | Tokens | Cost | Time |
+|---|---|---|---|
+| Old CrewAI 5-agent design | 273,563 | $0.624 | 312.3s |
+| Current (code-orchestrated, healthy proxy) | ~55,000–75,000 | **~$0.15–0.20** | **~230–260s** |
+
+That's a real **~75–80% cost / token reduction** vs the old design — cheaper on CV cache hit (profile stage becomes $0). Time savings are much more modest (~15–20%, not an order of magnitude) since enrich (page fetch + batched extraction) and score dominate wall-clock time regardless of architecture.
+
+**Proxy behavior matters more than any code change here.** Two runs with identical code but different Anthropic-compatible proxies varied from ~$0.15 to ~$0.66 and 234s to 960s for the same CV — see [Common proxy issues](#common-proxy-issues). Always sanity-check a new proxy/model pairing with one real run before trusting a cost estimate.
 
 ---
 
-## Common proxy errors (gwai.cloud)
+## Common proxy issues
 
 | Error | What to do |
 |---|---|
 | 429 rate limit | Increase `PROXY_MIN_REQUEST_INTERVAL=15` |
-| 402 billing | Top up credit on the gwai dashboard |
+| 402 billing | Top up credit on the proxy/reseller dashboard |
 | 403 blocked | User-Agent is handled automatically — no change needed |
 | `model_not_found` | Run `test_proxy.py` and align `MODEL` / `MODEL_CHEAP` |
+| `authentication_error: API key is invalid` | Check `ANTHROPIC_BASE_URL` actually matches where the key was issued — a stray `ANTHROPIC_BASE_URL` already set in your shell/session env silently wins over `.env` unless `load_dotenv(override=True)` is in effect (it is, in `pipeline.py`) |
+
+**Silent `max_tokens` non-compliance (found and worked around, not fully fixed):** some Anthropic-compatible proxies don't honor the `max_tokens` sent in the request — completion can run 3–5× over the requested cap, sometimes via extra "extended thinking" tokens the app never asked for (`finish_reason` stays `'stop'`, not `'length'`, and `reasoning_tokens` shows up in the raw usage payload). This was the single biggest cost/latency driver we found — bigger than any prompt-size optimization. `llm_client.chat()` explicitly sends `"thinking": {"type": "disabled"}` (falls back gracefully if a proxy rejects the param) and logs a `DIAGNOSTIC` line whenever a call still exceeds its cap, so a bad proxy/model pairing is visible in `pipeline.log` on the very first affected call instead of only showing up as an inflated bill. If you see repeated diagnostics, try a different proxy or the official `api.anthropic.com` before assuming the pipeline's prompts need trimming.
 
 ---
 
 ## Customization
 
-- `src/hunt_job/steps/search.py` — boards, regions, query count
-- `src/hunt_job/steps/verify.py` — trusted domains
-- `src/hunt_job/steps/match.py` — score weights (`0.40` / `0.35` / `0.25`) and `MIN_MATCH_SCORE`
-- `src/hunt_job/steps/report.py` — Jinja2 report template
-- Stage prompts live at the top of each file under `steps/` — when you change a cached prompt, bump `PROFILE_PROMPT_VERSION` (or the relevant version constant) so old cache entries are ignored
+Tunable funnel / scoring knobs live in **`.env`** (`HJ_*`) and `src/hunt_job/settings.py` (defaults + validation). Pipeline logs `config: …` at start of each run.
+
+| Env | Default | Meaning |
+|---|---|---|
+| `HJ_MAX_QUERIES` | 16 | Serper queries (single shot) |
+| `HJ_MAX_CANDIDATES_TO_ENRICH` | 30 | Pages to enrich after title-rank |
+| `HJ_TARGET_JOBS` | 10 | Report cap after score |
+| `HJ_MIN_MATCHED_FOR_FALLBACK` | 5 | Sonnet only if fewer strong matches |
+| `HJ_MIN_MATCH_SCORE` | 50 | Keep jobs at/above this % |
+| `HJ_WEAK_FALLBACK_COUNT` | 2 | Jobs kept (with a warning) when nothing clears `HJ_MIN_MATCH_SCORE` |
+| `HJ_WEIGHT_SKILL` / `ROLE` / `PREFERENCE` | 0.40 / 0.35 / 0.25 | Must sum to 1.0 |
+| `HJ_ENRICH_JOBS_PER_LLM_CALL` | 4 | Postings batched per enrich extraction call — higher amortizes the fixed prompt overhead across fewer calls |
+| `HJ_SCORE_JOBS_PER_LLM_CALL` | 6 | Jobs batched per scoring call |
+
+Code entry points:
+
+- `src/hunt_job/settings.py` — all knobs
+- `src/hunt_job/steps/match.py` — `compute_match`, `select_top_matches` (auditable math)
+- `src/hunt_job/steps/search.py` — boards / regions
+- `src/hunt_job/steps/report.py` — Jinja2 template
+- Stage prompts live at the top of each file under `steps/` — bump `PROFILE_PROMPT_VERSION` when changing the profile prompt

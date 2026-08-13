@@ -40,7 +40,7 @@ def _build_agent():
         "model": MODEL_SMART,
         "temperature": 0.4,
         "max_tokens": 4000,
-        "api_key": os.getenv("ANTHROPIC_API_KEY"),
+        "api_key": os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN"),
         "max_retries": int(os.getenv("ANTHROPIC_MAX_RETRIES", "2")),
     }
     base_url = os.getenv("ANTHROPIC_BASE_URL") or None
@@ -124,6 +124,7 @@ def find_more_candidates(
             prompt_tokens=int(getattr(metrics, "prompt_tokens", 0) or 0),
             completion_tokens=int(getattr(metrics, "completion_tokens", 0) or 0),
             cached_prompt_tokens=int(getattr(metrics, "cached_prompt_tokens", 0) or 0),
+            stage="fallback",
         ))
 
     parsed = getattr(result, "pydantic", None)

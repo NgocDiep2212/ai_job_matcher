@@ -33,6 +33,9 @@ class LLMUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_prompt_tokens: int = 0
+    reasoning_tokens: int = 0
+    stage: str = ""
+    note: str = ""
 
     @property
     def total_tokens(self) -> int:
@@ -51,7 +54,9 @@ def _wait_for_slot() -> None:
         _last_call = time.monotonic()
 
 
-def _extract_usage(response, model: str) -> LLMUsage:
+def _extract_usage(
+    response, model: str, stage: str = "", requested_max_tokens: int = 0,
+) -> LLMUsage:
     usage = getattr(response, "usage", None)
     prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
     completion = int(getattr(usage, "completion_tokens", 0) or 0)
@@ -59,11 +64,54 @@ def _extract_usage(response, model: str) -> LLMUsage:
     details = getattr(usage, "prompt_tokens_details", None)
     if details is not None:
         cached = int(getattr(details, "cached_tokens", 0) or 0)
+
+    # Diagnostic: figure out WHY completion_tokens might exceed requested
+    # max_tokens (proxy-side reasoning/thinking tokens? finish_reason mismatch?
+    # a completion_tokens_details field OpenAI-style providers expose?).
+    reasoning = 0
+    comp_details = getattr(usage, "completion_tokens_details", None)
+    if comp_details is not None:
+        reasoning = int(getattr(comp_details, "reasoning_tokens", 0) or 0)
+
+    note = ""
+    if requested_max_tokens and completion > requested_max_tokens:
+        finish_reason = ""
+        msg = None
+        try:
+            finish_reason = getattr(response.choices[0], "finish_reason", "") or ""
+            msg = response.choices[0].message
+        except Exception:
+            pass
+        extra_fields = []
+        if msg is not None:
+            for attr in ("reasoning_content", "thinking", "thinking_blocks"):
+                val = getattr(msg, attr, None)
+                if val:
+                    extra_fields.append(f"{attr}={len(str(val))}chars")
+        usage_dump = None
+        for method in ("model_dump", "dict"):
+            fn = getattr(usage, method, None)
+            if callable(fn):
+                try:
+                    usage_dump = fn()
+                except Exception:
+                    pass
+                break
+        note = (
+            f"completion={completion} > max_tokens={requested_max_tokens}; "
+            f"finish_reason={finish_reason!r}; reasoning_tokens={reasoning}; "
+            f"message_extra_fields={extra_fields or 'none'}; "
+            f"raw_usage={usage_dump if usage_dump is not None else vars(usage) if usage else None}"
+        )
+
     return LLMUsage(
         model=model,
         prompt_tokens=prompt,
         completion_tokens=completion,
         cached_prompt_tokens=cached,
+        reasoning_tokens=reasoning,
+        stage=stage,
+        note=note,
     )
 
 
@@ -74,6 +122,7 @@ def chat(
     max_tokens: int = 1500,
     temperature: float = 0.2,
     timeout: int = 90,
+    stage: str = "",
 ) -> tuple[str, LLMUsage]:
     """Single-turn completion. Returns (text, usage). Raises on failure after retries."""
     _wait_for_slot()
@@ -87,9 +136,14 @@ def chat(
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
-        "api_key": os.getenv("ANTHROPIC_API_KEY"),
+        "api_key": os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN"),
         "timeout": timeout,
         "num_retries": _NUM_RETRIES,
+        # Diagnostics showed completion_tokens regularly blowing past max_tokens
+        # via server-side "reasoning_tokens" (5-6.7k/call) on a plain
+        # extraction/scoring task that never asked for it. Explicitly disable —
+        # if the proxy rejects the param outright, fall back without it below.
+        "thinking": {"type": "disabled"},
     }
     if _BASE_URL:
         kwargs["api_base"] = _BASE_URL
@@ -99,11 +153,23 @@ def chat(
     try:
         response = litellm.completion(**kwargs)
     except Exception as exc:
-        from hunt_job.utils.api_errors import wrap_llm_error
+        if "thinking" in str(exc).lower():
+            kwargs.pop("thinking", None)
+            try:
+                response = litellm.completion(**kwargs)
+            except Exception as exc2:
+                from hunt_job.utils.api_errors import wrap_llm_error
 
-        raise wrap_llm_error(exc) from exc
+                raise wrap_llm_error(exc2) from exc2
+        else:
+            from hunt_job.utils.api_errors import wrap_llm_error
+
+            raise wrap_llm_error(exc) from exc
     text = response.choices[0].message.content or ""
-    return text, _extract_usage(response, model)
+    usage = _extract_usage(response, model, stage=stage, requested_max_tokens=max_tokens)
+    if usage.note:
+        print(f"[llm_client] DIAGNOSTIC stage={stage or 'unknown'} model={model} {usage.note}")
+    return text, usage
 
 
 def chat_model(
@@ -114,6 +180,7 @@ def chat_model(
     max_tokens: int = 1500,
     temperature: float = 0.2,
     timeout: int = 90,
+    stage: str = "",
 ):
     """Completion parsed into a Pydantic model, with one repair retry on bad JSON.
 
@@ -124,19 +191,20 @@ def chat_model(
     usages: list[LLMUsage] = []
     text, usage = chat(
         prompt, model=model, max_tokens=max_tokens,
-        temperature=temperature, timeout=timeout,
+        temperature=temperature, timeout=timeout, stage=stage,
     )
     usages.append(usage)
     try:
         return parse_model_from_llm(text, schema), usages
     except Exception as exc:
+        print(f"[llm_client] stage={stage or 'unknown'} JSON parse failed, retrying once: {exc}")
         repair = (
             f"{prompt}\n\nYour previous answer could not be parsed "
             f"({exc}). Return ONLY the valid JSON object — no other text."
         )
         text, usage = chat(
             repair, model=model, max_tokens=max_tokens,
-            temperature=0.0, timeout=timeout,
+            temperature=0.0, timeout=timeout, stage=stage,
         )
         usages.append(usage)
         return parse_model_from_llm(text, schema), usages

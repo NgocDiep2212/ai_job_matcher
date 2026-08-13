@@ -9,10 +9,9 @@ from __future__ import annotations
 
 from hunt_job.schemas import CVProfile
 from hunt_job.utils.cv_cache import get_cv_hash, load_cache, save_cache
-from hunt_job.utils.json_parse import parse_model_from_llm
-from hunt_job.utils.llm_client import MODEL_CHEAP, LLMUsage, chat
+from hunt_job.utils.llm_client import MODEL_CHEAP, LLMUsage, chat_model
 
-PROFILE_PROMPT_VERSION = "v3"
+PROFILE_PROMPT_VERSION = "v4"
 
 _PROFILE_PROMPT = """\
 Analyze this CV and return ONLY a JSON object — no markdown, no explanation.
@@ -41,6 +40,9 @@ Rules:
   (e.g. "AI Automation Engineer", "Integration Engineer", "LLM Application Engineer") over
   generic ones ("Backend Developer", "Full Stack Developer", "Software Engineer") unless that
   generic title is clearly their primary identity on the CV
+- title_groups must be ATS-friendly market titles: do NOT embed specializations in parentheses
+  or ampersand clauses. Prefer separate titles ("AI Engineer", "RAG Engineer") over
+  "AI Engineer (Chatbot & RAG)". Keep each title short (typically 2–4 words).
 - Do NOT list a title the candidate cannot realistically apply for at their level (e.g. Principal
   for a junior)
 - strengths: outcomes or differentiators evidenced in the CV (metrics, ownership, domain depth)
@@ -63,8 +65,14 @@ def build_profile(cv_text: str) -> tuple[CVProfile, list[LLMUsage]]:
         return CVProfile.model_validate(cached), []
 
     prompt = _PROFILE_PROMPT.replace("{cv_text}", cv_text[:8000])
-    text, usage = chat(prompt, model=MODEL_CHEAP, max_tokens=1500, temperature=0.1)
-    profile = parse_model_from_llm(text, CVProfile)
+    # chat_model (not chat + manual parse): gives profile the same one-shot
+    # JSON-repair retry that enrich/score/improve already have, so a
+    # malformed response (the proxy doesn't reliably honor max_tokens — see
+    # llm_client diagnostics) degrades to one retry instead of crashing the
+    # whole pipeline after the CV has already been billed.
+    profile, usages = chat_model(
+        prompt, CVProfile, model=MODEL_CHEAP, max_tokens=1500, temperature=0.1, stage="profile",
+    )
 
     save_cache("profile", cv_hash, profile.model_dump(), version=PROFILE_PROMPT_VERSION)
-    return profile, [usage]
+    return profile, usages

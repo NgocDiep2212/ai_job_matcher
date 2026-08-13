@@ -8,17 +8,21 @@ in parallel. Results are deduped by URL and against the cross-run jobs store.
 from __future__ import annotations
 
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import requests
 
 from hunt_job.schemas import CVProfile
+from hunt_job import settings as settings_mod
 from hunt_job.utils import jobs_store
 
-MAX_QUERIES = 8
-RESULTS_PER_QUERY = 10
 SEARCH_TIMEOUT = 10
+
+# Back-compat aliases (resolved at import; call sites should prefer settings_mod.settings)
+MAX_QUERIES = settings_mod.settings.max_queries
+RESULTS_PER_QUERY = settings_mod.settings.results_per_query
 
 # General platforms per region (mirrors the old research_task instructions)
 _REGION_PLATFORMS: dict[str, list[str]] = {
@@ -140,6 +144,24 @@ def _title_keywords(title: str) -> str:
     return " ".join(words[:3])
 
 
+def _searchable_title(title: str) -> str:
+    """Strip parentheticals and ampersands so Serper can match real board titles.
+
+    "AI Engineer (Chatbot & RAG)" → "AI Engineer"
+    """
+    cleaned = re.sub(r"\([^)]*\)", " ", title or "")
+    cleaned = cleaned.replace("&", " ")
+    return " ".join(cleaned.split())
+
+
+def _needs_keyword_mode(title: str) -> bool:
+    """True when an exact quoted title is unlikely to hit job-board indexes."""
+    if "(" in (title or "") or "&" in (title or ""):
+        return True
+    words = (title or "").replace("/", " ").replace("-", " ").split()
+    return len(words) > 4
+
+
 def _next_title(titles: list[str], slot: int) -> str:
     """Limit-independent title stream: primary, primary, secondary, repeat.
 
@@ -159,13 +181,14 @@ def _next_title(titles: list[str], slot: int) -> str:
 
 
 def plan_queries(
-    profile: CVProfile, location: str, limit: int = MAX_QUERIES
+    profile: CVProfile, location: str, limit: int | None = None
 ) -> list[str]:
     """Build up to `limit` site: queries — primary title prioritized across platforms.
 
-    Pass a larger limit to get extra distinct queries for a second search round
-    (used when too many round-1 links fail verification).
+    Default limit is ``settings.max_queries`` (HJ_MAX_QUERIES).
     """
+    if limit is None:
+        limit = settings_mod.settings.max_queries
     region = _detect_region(location)
     platforms = list(_REGION_PLATFORMS[region])
 
@@ -185,23 +208,26 @@ def plan_queries(
     while len(queries) < limit and i < max_attempts:
         platform = platforms[i % len(platforms)]
         title = _next_title(titles, len(queries))
-        # Boards like itviec/topdev don't index long English titles well.
-        # Use short unquoted keywords so Serper finds actual results.
-        if platform in _KEYWORD_MODE_PLATFORMS:
-            kw = _title_keywords(title)
+        clean = _searchable_title(title) or title
+        # Keyword mode: itviec/topdev always, plus any title with (), &, or >4 words
+        # (exact quoted niche titles rarely exist on boards).
+        use_kw = platform in _KEYWORD_MODE_PLATFORMS or _needs_keyword_mode(title)
+        if use_kw:
+            kw = _title_keywords(clean)
             q = f"site:{platform} {kw} {loc_token}".strip()
         else:
-            q = f'site:{platform} "{title}" {loc_token}'.strip()
+            q = f'site:{platform} {clean} {loc_token}'.strip()
         if q in queries and skills:
             skill = skills[(i // len(platforms)) % len(skills)]
-            if platform in _KEYWORD_MODE_PLATFORMS:
-                q = f"site:{platform} {_title_keywords(title)} {skill} {loc_token}".strip()
+            if use_kw:
+                q = f"site:{platform} {_title_keywords(clean)} {skill} {loc_token}".strip()
             else:
-                q = f'site:{platform} "{title}" {skill} {loc_token}'.strip()
+                q = f'site:{platform} "{clean}" {skill} {loc_token}'.strip()
         if q not in queries:
             queries.append(q)
         i += 1
     return queries
+
 
 
 def title_relevance(text: str, profile: CVProfile) -> int:
@@ -263,7 +289,7 @@ def _serper_search(query: str) -> tuple[list[SearchCandidate], str | None]:
     try:
         resp = requests.post(
             "https://google.serper.dev/search",
-            json={"q": query, "num": RESULTS_PER_QUERY, "tbs": "qdr:m"},
+            json={"q": query, "num": settings_mod.settings.results_per_query, "tbs": "qdr:m"},
             headers={
                 "X-API-KEY": api_key,
                 "Content-Type": "application/json",

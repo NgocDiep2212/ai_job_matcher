@@ -23,7 +23,7 @@ _TEMPLATE = Template("""\
 | Rank | Job Title | Company | Category | Match% | Prob% | Salary | Benefits | Apply Link | Status |
 |---|---|---|---|---|---|---|---|---|---|
 {% for m in matched -%}
-| {{ loop.index }} | {{ m.job.title | e }} | {{ m.job.company | e }} | {{ m.job.job_category | e }} | {{ m.match_score }} | {{ m.apply_probability }} | {{ m.job.salary or "—" }} | {{ m.job.benefits or "—" }} | [Apply ↗]({{ m.job.link }}) | {{ "✅ Verified" if m.job.link_verified else "⚠️ Unverified" }} |
+| {{ loop.index }} | {{ m.job.title | e }} | {{ (m.job.company or "—") | e }} | {{ m.job.job_category | e }} | {{ m.match_score }} | {{ m.apply_probability }} | {{ m.job.salary or "—" }} | {{ m.job.benefits or "—" }} | [Apply ↗]({{ m.job.link }}) | {{ "✅ Verified" if m.job.link_verified else "⚠️ Unverified" }} |
 {% endfor %}
 
 ## Match Details
@@ -43,12 +43,16 @@ _TEMPLATE = Template("""\
 {% endfor %}
 
 ## Key Challenges by Job Category
+{% if challenges_by_category %}
 {% for category, challenges in challenges_by_category %}
 **{{ category }}**
 {% for c in challenges -%}
 - {{ c }}
 {% endfor %}
 {% endfor %}
+{% else %}
+_No challenge details extracted (pages were limited or blocked)._
+{% endif %}
 
 ## CV Improvement Highlights
 {% for b in improvements.rewritten_bullets -%}

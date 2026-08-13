@@ -55,7 +55,7 @@ flowchart TB
   UI --> P
   CLI --> P
   P --> S1 & S2 & S3 & S4 & S5 & S6 & S7
-  S4 -.->|only if &lt; 6 jobs| S4b
+  S5 -.->|only if matched &lt; 5| S4b
   S1 --> LLM
   S1 --> Cache
   S2 --> Serper
@@ -102,7 +102,7 @@ The previous design used a multi-agent CrewAI crew (planner, researcher, matcher
 | Report tables | Jinja2 | Links must be byte-exact |
 | Gap-fill research | Sonnet agent | **Only** when too few jobs |
 
-Only stage **4b** (`research_fallback.py`) is still an agent.
+Only stage **5b** (`research_fallback.py`, triggered after scoring) is still an agent.
 
 ### 3.2 Two model tiers
 
@@ -155,14 +155,20 @@ flowchart LR
 
 Orchestrator: `src/hunt_job/pipeline.py` → `run_pipeline(cv_text, location, job_preferences)`.
 
-Constants:
+Constants (env-overridable via `HJ_*` — see `settings.py`):
 
-| Constant | Value | Role |
+| Knob | Default | Role |
 |---|---|---|
-| `TARGET_JOBS` | 12 | Cap jobs after enrich |
-| `MIN_JOBS_BEFORE_FALLBACK` | 6 | Trigger Sonnet researcher |
-| `MAX_CANDIDATES_TO_ENRICH` | 20 | Cap pages fetched / LLM-extracted |
-| `MIN_MATCH_SCORE` | 50 | Drop weak matches from report |
+| `HJ_MAX_QUERIES` | 16 | Single-shot Serper query count |
+| `HJ_MAX_CANDIDATES_TO_ENRICH` | 30 | Cap pages after title-relevance rank |
+| `HJ_TARGET_JOBS` | 10 | Report cap after `select_top_matches` |
+| `HJ_MIN_MATCHED_FOR_FALLBACK` | 5 | Trigger one Sonnet fallback if strong matches &lt; this |
+| `HJ_MIN_MATCH_SCORE` | 50 | Drop weak matches from report |
+| `HJ_WEAK_FALLBACK_COUNT` | 2 | Jobs kept (with a warning) when nothing clears `HJ_MIN_MATCH_SCORE` |
+| `HJ_ENRICH_JOBS_PER_LLM_CALL` | 4 | Postings batched per enrich extraction call |
+| `HJ_SCORE_JOBS_PER_LLM_CALL` | 6 | Jobs batched per scoring call |
+
+Funnel: search (single shot) → verify → enrich → score all → `select_top_matches` → (optional Sonnet, only if matched &lt; `HJ_MIN_MATCHED_FOR_FALLBACK`) → improve + report. No search round-2.
 
 ### Stage 1 — Profile (`steps/profile.py`)
 
@@ -177,7 +183,7 @@ flowchart TD
 ```
 
 - One cheap LLM call produces domain, experience level, **title_groups**, skills, strengths, gaps.
-- Cached under `outputs/cv_cache/profile_<hash>.json` with `PROFILE_PROMPT_VERSION` (currently `v3`).
+- Cached under `outputs/cv_cache/profile_<hash>.json` with `PROFILE_PROMPT_VERSION` (currently `v4`).
 - Changing the prompt version invalidates old caches automatically.
 - **title_groups[0]** is the primary target title (e.g. `AI Automation Engineer`). Secondary titles must be close lateral moves, not broad umbrellas like bare `Backend Developer`.
 
@@ -204,7 +210,7 @@ Platforms depend on **location region** (Vietnam / Singapore / SEA / Australia /
 - Confirmed dead (404/410) → cached in SQLite so future runs skip them.
 - Rate-limit / bot walls (403, connection errors) are **not** cached as dead (retry next run).
 
-If too few live links remain, the orchestrator runs a **second search round** with extra planned queries.
+Search is single-shot — there is no second search round if too few live links remain. The only recall safety-net is the post-score Sonnet fallback (Stage 5b), which only triggers on too few *matched* jobs, not too few live links.
 
 ### Stage 3.5 — Title relevance ranking (`search.rank_by_title_relevance`)
 
@@ -212,24 +218,25 @@ Before spending tokens on enrich:
 
 - Score each candidate’s Serper title/snippet against `title_groups` (primary weighs more).
 - Penalize over-senior titles (`Principal`, `Staff`, …) when the profile is junior.
-- Keep the top `MAX_CANDIDATES_TO_ENRICH` (20).
+- Keep the top `HJ_MAX_CANDIDATES_TO_ENRICH` (30).
 
 This is why a CV titled **AI Automation Engineer** should not be dominated by random Java/Golang backend posts that merely verified successfully.
 
 ### Stage 4 — Enrich (`steps/enrich.py`)
 
-1. Fetch job page HTML/text in parallel.
-2. Batch candidates into cheap LLM calls that extract structured `JobItem` fields (salary, skills, challenges, category).
+1. Fetch job page HTML/text in parallel (page text truncated to `PAGE_TEXT_LIMIT` chars, currently 3500).
+2. Batch candidates into cheap LLM calls that extract structured `JobItem` fields (salary, skills, challenges, category) — one automatic JSON-repair retry on malformed output before the batch is skipped.
 3. Attach `link` and `link_verified` **in code** by index — the model never invents URLs.
-4. Sort newest-first; keep up to `TARGET_JOBS`.
-5. Record jobs in `jobs.db`.
+4. Record jobs in `jobs.db`.
 
-### Stage 4b — Fallback researcher (`steps/research_fallback.py`)
+**All** extracted jobs proceed to scoring — there is no sort/cap to `TARGET_JOBS` at this stage; capping happens later in `select_top_matches` (Stage 5).
 
-Runs **only if** `len(jobs) < MIN_JOBS_BEFORE_FALLBACK` (6).
+### Stage 5b — Fallback researcher (`steps/research_fallback.py`)
+
+Runs **only if**, after scoring, `len(matched) < HJ_MIN_MATCHED_FOR_FALLBACK` (5) — i.e. too few jobs *cleared the match bar*, not too few jobs were found or enriched.
 
 - Sonnet agent with Serper tool searches for more postings.
-- Results go through the same verify → enrich path.
+- Results go through the same verify → enrich → score path, then matches are re-selected.
 - Avoids paying for an agent on every run.
 
 ### Stage 5 — Score (`steps/match.py`)
@@ -257,13 +264,15 @@ match_score = 0.40 × skill_overlap
 **Apply probability (code):** starts from `match_score`, then:
 
 - `+5` if salary clearly above expectation
-- `−12.5` per hard skill gap
+- `−10` per hard skill gap
 - `−5` per soft mismatch (seniority / work mode)
 - Clamped to `[0, 95]`
 
-**Weak-match filter:** jobs below `MIN_MATCH_SCORE` (50) are removed. If *nothing* clears the bar, the best 1–2 are kept with a report warning — never silently present 28% matches as “top jobs”.
+**Low-confidence guard (`score_jobs`):** if a job's `required_skills` and `company` are both empty (enrich found nothing beyond the search title — usually a blocked page), `match_score`/`apply_probability` are hard-capped below `HJ_MIN_MATCH_SCORE`, regardless of how well the title matches. Without this, a title-only role_fit could push a data-free posting past the strong-match bar and it would misleadingly look like a confident 70%+ match in the report.
 
-### Stage 6 — Improve (`steps/improve.py`)
+**Weak-match filter (`select_top_matches`):** jobs below `HJ_MIN_MATCH_SCORE` (50) are removed. If *nothing* clears the bar, the best `HJ_WEAK_FALLBACK_COUNT` (2) are kept with a report warning — never silently present 28% matches as “top jobs”.
+
+### Stage 6a — Improve (`steps/improve.py`)
 
 One cheap LLM call over the profile + matched jobs:
 
@@ -272,7 +281,7 @@ One cheap LLM call over the profile + matched jobs:
 - Executive summary
 - Action plan
 
-### Stage 7 — Report (`steps/report.py` + `utils/html_report.py`)
+### Stage 6b — Report (`steps/report.py` + `utils/html_report.py`)
 
 - Jinja2 renders Markdown tables from `MatchedJob` / `ImproveSuggestions` (0 LLM).
 - `html_report.py` wraps Markdown into styled HTML and injects token/cost metrics.
@@ -287,7 +296,9 @@ One cheap LLM call over the profile + matched jobs:
 - LiteLLM completion with optional `ANTHROPIC_BASE_URL` (reseller proxies).
 - Neutral `User-Agent` (some proxies block SDK defaults).
 - Throttle: `PROXY_MIN_REQUEST_INTERVAL` between calls (Cloudflare 429 protection).
-- Returns `LLMUsage` per call for exact cost accounting (`utils/metrics.py`).
+- Returns `LLMUsage` per call for exact cost accounting (`utils/metrics.py`), tagged with a `stage` name — `pipeline.py` aggregates and logs a token breakdown per stage at the end of every run.
+- Explicitly sends `"thinking": {"type": "disabled"}` on every call (with a graceful retry-without-it if a proxy rejects the param). **Why:** some Anthropic-compatible proxies don't honor `max_tokens` — completion can run 3–5× over the requested cap via unrequested "extended thinking" tokens (`finish_reason` stays `'stop'`, not `'length'`). This was the single biggest cost/latency driver found in practice, bigger than any prompt-size change. `chat()` logs a `DIAGNOSTIC` line whenever a call still exceeds its cap, so a bad proxy/model pairing is visible in `pipeline.log` immediately instead of only showing up as an inflated bill — see the README's [Common proxy issues](../README.md#common-proxy-issues).
+- `chat_model()` gives every structured call (profile/enrich/score/improve) one automatic JSON-repair retry on malformed output, so a single bad response degrades to a retry instead of crashing the whole run.
 
 ### 6.2 CV cache (`utils/cv_cache.py`)
 
@@ -328,7 +339,7 @@ sequenceDiagram
   User->>Streamlit: Upload CV + location
   Streamlit->>Streamlit: parse_cv / validate
   Streamlit->>Pipe: run_pipeline(...)
-  loop Stages 1–7
+  loop Stages 1–6
     Pipe->>Steps: stage function
     Steps-->>Pipe: data + LLMUsage
     Pipe->>Streamlit: pipeline status (sidebar)
@@ -360,10 +371,10 @@ hunt_job/
 │   │   ├── search.py            # Stage 2 + title relevance
 │   │   ├── verify.py            # Stage 3
 │   │   ├── enrich.py            # Stage 4
-│   │   ├── research_fallback.py # Stage 4b (agent)
+│   │   ├── research_fallback.py # Stage 5b (agent, post-score)
 │   │   ├── match.py             # Stage 5 + weak filter
-│   │   ├── improve.py           # Stage 6
-│   │   └── report.py            # Stage 7 (Jinja2)
+│   │   ├── improve.py           # Stage 6a
+│   │   └── report.py            # Stage 6b (Jinja2)
 │   ├── tools/job_tools.py       # Serper tool for fallback agent
 │   └── utils/                   # llm_client, cache, store, metrics, …
 ├── streamlit_app.py
@@ -381,11 +392,12 @@ A past failure mode: CV = **AI Automation Engineer**, report = Java/Golang Backe
 
 | Control | Where | Effect |
 |---|---|---|
-| Primary title in profile | `profile.py` v3 prompt | `title_groups[0]` = real target |
+| Primary title in profile | `profile.py` v4 prompt | `title_groups[0]` = real target |
 | Primary-heavy queries | `search._next_title` | ~2/3 searches use primary title |
 | Title relevance rank | `search.rank_by_title_relevance` | Enrich AI-like titles first |
 | Seniority penalty | same | Juniors deprioritize Principal/Staff |
-| Min match score | `match.filter_weak_matches` | Drop &lt; 50% unless nothing else exists |
+| Low-confidence guard | `match.score_jobs` | No skills/company extracted ⇒ capped below min score, can't fake a strong match |
+| Min match score | `match.select_top_matches` | Drop &lt; 50% unless nothing else exists |
 | Report warning | `pipeline.py` | Explicit note when only weak matches remain |
 
 ---
@@ -406,6 +418,8 @@ Rough cost drivers (per run, cache miss):
 | Report | No | Jinja2 |
 
 Proxy users should set `PROXY_MIN_REQUEST_INTERVAL` and ensure `MODEL` / `MODEL_CHEAP` are **routable** on their key (listed ≠ available channel). Use `test_proxy.py` to probe.
+
+**Proxy choice affects cost/latency more than any of the above.** Real logged runs on the same CV ranged from ~$0.15/230s (healthy proxy) to ~$0.66/960s (proxy silently ignoring `max_tokens`, forcing extra JSON-repair retries) — see [6.1 LLM client](#61-llm-client-utilsllm_clientpy) and the README's [Measured cost](../README.md#measured-cost-real-runs-not-an-estimate) section for real numbers instead of estimates.
 
 ---
 

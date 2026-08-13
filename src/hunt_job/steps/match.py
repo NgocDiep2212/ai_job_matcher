@@ -1,23 +1,21 @@
 """Stage 4 — match scoring.
 
 The LLM only judges (sub-scores per criterion); all arithmetic — the weighted
-match score and apply-probability adjustments — is computed in code, because
-LLMs are unreliable calculators.
+match score, apply-probability, filter, and top-N cap — is computed in code
+via ``settings`` so operators can tune thresholds without editing formulas.
 """
 from __future__ import annotations
 
 from hunt_job.schemas import CVProfile, JobItem, JobScore, JobScoreList, MatchedJob
+from hunt_job import settings as settings_mod
 from hunt_job.utils.llm_client import MODEL_CHEAP, LLMUsage, chat_model
 
-WEIGHT_SKILL = 0.40
-WEIGHT_ROLE = 0.35
-WEIGHT_PREFERENCE = 0.25
-
-JOBS_PER_LLM_CALL = 6
-# Jobs below this match% are poor fits (wrong stack/seniority) and should not
-# appear as "top matches". If nothing clears the bar we keep a tiny fallback.
-MIN_MATCH_SCORE = 50
-WEAK_FALLBACK_COUNT = 2
+# Back-compat names for imports; prefer settings_mod.settings at runtime.
+MIN_MATCH_SCORE = settings_mod.settings.min_match_score
+WEAK_FALLBACK_COUNT = settings_mod.settings.weak_fallback_count
+WEIGHT_SKILL = settings_mod.settings.weight_skill
+WEIGHT_ROLE = settings_mod.settings.weight_role
+WEIGHT_PREFERENCE = settings_mod.settings.weight_preference
 
 _SCORE_PROMPT = """\
 Score each job below against the candidate profile. Return ONLY a JSON object.
@@ -56,6 +54,11 @@ Scoring criteria:
   - 60–75: core skills present, missing 1–2 important ones
   - 30–50: partial overlap, wrong primary stack
   - 0–20: different domain
+  If this job's "Required skills" is "not stated" (extraction found nothing —
+  page was blocked or empty), you cannot verify overlap from evidence. Do NOT
+  infer a high score from the title alone: score skill_overlap ≤ 35, set
+  hard_skill_gaps=0 (unknown ≠ gap), and say "insufficient data extracted from
+  posting" as the match_reason instead of guessing at fit.
 - role_fit: does the title/category align with the candidate's level and domain?
   Higher when the role is a natural next step or lateral move.
 - preference_alignment: match against the stated preferences (salary, work mode,
@@ -98,14 +101,24 @@ def _job_block(idx: int, job: JobItem) -> str:
 
 
 def compute_match(score: JobScore) -> tuple[int, int]:
-    """(match_score, apply_probability) from sub-scores — deterministic math."""
+    """(match_score, apply_probability) from sub-scores — deterministic math.
+
+    Formula (tunable via HJ_WEIGHT_* / documented here for audit):
+      match = round(w_skill*skill + w_role*role + w_pref*pref)   # each clamped 0–100
+      prob  = match
+            + 5  if salary_above_expectation
+            - 10 * hard_skill_gaps
+            - 5  * soft_mismatches
+      prob  = clamp(prob, 0, 95)
+    """
     def clamp(v: int) -> int:
         return max(0, min(100, int(v)))
 
+    s = settings_mod.settings
     match = round(
-        WEIGHT_SKILL * clamp(score.skill_overlap)
-        + WEIGHT_ROLE * clamp(score.role_fit)
-        + WEIGHT_PREFERENCE * clamp(score.preference_alignment)
+        s.weight_skill * clamp(score.skill_overlap)
+        + s.weight_role * clamp(score.role_fit)
+        + s.weight_preference * clamp(score.preference_alignment)
     )
 
     prob = float(match)
@@ -126,9 +139,10 @@ def score_jobs(
     """Score all jobs (batched LLM calls) and return them sorted by match score."""
     matched: list[MatchedJob] = []
     usages: list[LLMUsage] = []
+    batch_size = settings_mod.settings.score_jobs_per_llm_call
 
-    for start in range(0, len(jobs), JOBS_PER_LLM_CALL):
-        batch = jobs[start:start + JOBS_PER_LLM_CALL]
+    for start in range(0, len(jobs), batch_size):
+        batch = jobs[start:start + batch_size]
         jobs_text = "\n\n".join(_job_block(i, j) for i, j in enumerate(batch))
         prompt = (
             _SCORE_PROMPT
@@ -139,6 +153,7 @@ def score_jobs(
         try:
             score_list, batch_usages = chat_model(
                 prompt, JobScoreList, model=MODEL_CHEAP, max_tokens=2000, temperature=0.1,
+                stage="score",
             )
             usages.extend(batch_usages)
         except Exception as exc:
@@ -150,6 +165,16 @@ def score_jobs(
                 continue
             match_score, apply_prob = compute_match(score)
             job = batch[score.index]
+            # A job with no extracted skills AND no company means enrich found
+            # almost nothing beyond the search title (blocked/empty page). Don't
+            # let a title-only role_fit alone push this past the strong-match
+            # bar — cap it below min_match_score so select_top_matches's
+            # existing weak-fallback path (with its warning note) handles it
+            # honestly instead of presenting a data-free job as a solid match.
+            if not job.required_skills and not job.company:
+                cap = settings_mod.settings.min_match_score - 1
+                match_score = min(match_score, cap)
+                apply_prob = min(apply_prob, cap)
             # Guard against the LLM inventing skills that weren't in the job's
             # required_skills list — keep only verbatim (case-insensitive) matches.
             required_lower = {s.strip().lower() for s in job.required_skills}
@@ -173,18 +198,71 @@ def score_jobs(
 def filter_weak_matches(
     matched: list[MatchedJob],
     *,
-    min_score: int = MIN_MATCH_SCORE,
-    fallback_count: int = WEAK_FALLBACK_COUNT,
+    min_score: int | None = None,
+    fallback_count: int | None = None,
 ) -> tuple[list[MatchedJob], bool]:
-    """Drop low-score jobs so the report is not filled with irrelevant roles.
+    """Drop jobs below min_match_score (settings). Kept for smoke / callers.
 
-    Returns (kept, used_weak_fallback). When every job scores below the bar we
-    keep the best few so the report is not empty, and flag the fallback so the
-    caller can warn the user.
+    Prefer ``select_top_matches`` in the pipeline — it also caps to target_jobs.
     """
+    min_score = settings_mod.settings.min_match_score if min_score is None else min_score
+    fallback_count = (
+        settings_mod.settings.weak_fallback_count if fallback_count is None else fallback_count
+    )
     if not matched:
         return [], False
     strong = [m for m in matched if m.match_score >= min_score]
     if strong:
         return strong, False
     return matched[: max(0, fallback_count)], True
+
+
+def select_top_matches(
+    scored: list[MatchedJob],
+    *,
+    min_score: int | None = None,
+    target: int | None = None,
+    weak_count: int | None = None,
+) -> tuple[list[MatchedJob], bool, dict]:
+    """Filter ≥ min_score, sort by match_score, cap to target_jobs.
+
+    Returns (selected, used_weak_fallback, audit) where ``audit`` is a small
+    dict for logging: scored / kept_strong / dropped / returned.
+    """
+    min_score = settings_mod.settings.min_match_score if min_score is None else min_score
+    target = settings_mod.settings.target_jobs if target is None else target
+    weak_count = settings_mod.settings.weak_fallback_count if weak_count is None else weak_count
+
+    ordered = sorted(scored, key=lambda m: m.match_score, reverse=True)
+    strong = [m for m in ordered if m.match_score >= min_score]
+    dropped = len(ordered) - len(strong)
+
+    if strong:
+        selected = strong[:target]
+        audit = {
+            "scored": len(ordered),
+            "kept_strong": len(strong),
+            "dropped": dropped,
+            "returned": len(selected),
+            "weak_fallback": False,
+            "min_score": min_score,
+            "target": target,
+        }
+        return selected, False, audit
+
+    selected = ordered[: max(0, weak_count)]
+    audit = {
+        "scored": len(ordered),
+        "kept_strong": 0,
+        "dropped": len(ordered),
+        "returned": len(selected),
+        "weak_fallback": True,
+        "min_score": min_score,
+        "target": target,
+    }
+    return selected, True, audit
+
+
+def needs_sonnet_fallback(matched_count: int) -> bool:
+    """True when strong matches are too few — single post-score fallback gate."""
+    return matched_count < settings_mod.settings.min_matched_for_fallback

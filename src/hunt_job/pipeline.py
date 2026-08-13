@@ -1,23 +1,25 @@
 """Code-orchestrated job-match pipeline.
 
-Replaces the 5-agent CrewAI crew with:
+Simplified funnel (one deterministic path, one Sonnet fallback):
 
-  Stage 1  profile   — 1 Haiku call (cached per CV hash + prompt version)
-  Stage 2  search    — deterministic query planner + parallel Serper searches
-  Stage 3  verify    — parallel HTTP link checks (no LLM), dead-link cache
-  Stage 4  enrich    — parallel page fetch + batched Haiku field extraction
-  Stage 4b fallback  — Sonnet research agent, ONLY if too few verified jobs
-  Stage 5  score     — batched Haiku sub-scores; weighted math in code
-  Stage 6  improve   — 1 Haiku call (suggestions + report prose)
-  Stage 7  report    — Jinja2 template, zero LLM, byte-exact links
+  1  profile   — Haiku, cached per CV hash
+  2  search    — plan HJ_MAX_QUERIES Serper queries (single shot, no round-2)
+  3  verify    — parallel HTTP; drop dead/untrusted links
+  4  enrich    — title-rank → top HJ_MAX_CANDIDATES_TO_ENRICH → fetch + Haiku
+  5  score     — Haiku sub-scores; select_top_matches (filter + rank + cap)
+                 → if matched < HJ_MIN_MATCHED_FOR_FALLBACK: one Sonnet fallback
+  6  improve + report — Haiku tips + Jinja2
 
-Only the fallback researcher is an agent; everything else is a direct LLM call
-or plain code, so token cost and latency drop sharply and links can never be
-corrupted by LLM re-copying.
+Knobs: ``hunt_job.settings`` / ``HJ_*`` env vars. Math: ``match.compute_match``
+and ``match.select_top_matches`` (auditable, no LLM arithmetic).
 """
 from dotenv import load_dotenv
 
-load_dotenv()
+# override=True: .env must win over any stray same-named var already present
+# in the process environment (e.g. a shell/session default) — a silent
+# fallback to the wrong value here sends the proxy-only API key to the wrong
+# base URL and fails with a confusing "API key is invalid" error.
+load_dotenv(override=True)
 
 import sys
 import time
@@ -26,15 +28,12 @@ from pathlib import Path
 from typing import Callable
 
 from hunt_job.schemas import CVProfile, ImproveSuggestions, JobItem, MatchedJob
+from hunt_job.settings import reload_settings
 from hunt_job.steps import enrich, improve, match, profile as profile_step, report, search, verify
 from hunt_job.utils import jobs_store
 from hunt_job.utils.cv_parser import validate_cv_text
 from hunt_job.utils.llm_client import LLMUsage
 from hunt_job.utils.pipeline_tracker import PIPELINE_STAGE_COUNT, write_pipeline_status
-
-TARGET_JOBS = 10
-MIN_JOBS_BEFORE_FALLBACK = 7
-MAX_CANDIDATES_TO_ENRICH = 50
 
 
 @dataclass
@@ -68,7 +67,15 @@ def _reset_pipeline_log() -> None:
 def _tlog(msg: str) -> None:
     elapsed = time.monotonic() - _t0
     line = f"[{elapsed:6.1f}s] {msg}"
-    sys.__stdout__.write(line + "\n")
+    try:
+        sys.__stdout__.write(line + "\n")
+    except UnicodeEncodeError:
+        # Windows console codepages (cp1252/cp1258) can't encode some
+        # Unicode punctuation (e.g. '≤') or Vietnamese diacritics that
+        # end up in job titles/CV text — never crash the pipeline over a
+        # log line, just degrade the console output.
+        enc = getattr(sys.__stdout__, "encoding", None) or "ascii"
+        sys.__stdout__.write(line.encode(enc, errors="replace").decode(enc) + "\n")
     sys.__stdout__.flush()
     try:
         with PIPELINE_LOG_PATH.open("a", encoding="utf-8") as fh:
@@ -81,6 +88,24 @@ def _default_on_step(stage: int, label: str) -> None:
     write_pipeline_status(stage, running=stage < PIPELINE_STAGE_COUNT)
 
 
+def _log_selection_audit(scored: list[MatchedJob], audit: dict) -> None:
+    min_score = audit["min_score"]
+    for m in scored:
+        if m.match_score < min_score:
+            reason = (m.match_reason or "")[:80]
+            _tlog(f"  dropped: {m.job.title[:50]!r} score={m.match_score} reason={reason}")
+    _tlog(
+        f"  scored={audit['scored']} kept_strong={audit['kept_strong']} "
+        f"dropped={audit['dropped']} returned={audit['returned']}"
+        + (" (weak fallback)" if audit["weak_fallback"] else "")
+    )
+
+
+# Back-compat alias used by smoke_test
+def needs_quality_fallback(matched_count: int) -> bool:
+    return match.needs_sonnet_fallback(matched_count)
+
+
 def run_pipeline(
     cv_text: str,
     location: str = "Ho Chi Minh City, Vietnam",
@@ -88,6 +113,8 @@ def run_pipeline(
     on_step: Callable[[int, str], None] | None = None,
 ) -> PipelineResult:
     """Run the full pipeline. Raises ValueError for an invalid CV."""
+    cfg = reload_settings()
+
     _reset_pipeline_log()
     start = time.perf_counter()
     result = PipelineResult()
@@ -97,8 +124,10 @@ def run_pipeline(
     if not ok:
         raise ValueError(f"Invalid CV — stopping pipeline to avoid wasting API quota. {msg}")
 
+    _tlog(f"config: {cfg.summary()}")
+
     # Stage 1 — CV profile (cached)
-    _tlog("stage 1/5: CV profile (Haiku, cached per CV hash)")
+    _tlog("stage 1/6: CV profile (Haiku, cached per CV hash)")
     cv_profile, usages = profile_step.build_profile(cv_text)
     result.profile = cv_profile
     result.usages.extend(usages)
@@ -107,10 +136,9 @@ def run_pipeline(
           + ("  [cache hit — 0 LLM calls]" if not usages else ""))
     notify(1, "CV profile")
 
-    # Stage 2 — deterministic queries, parallel searches (primary title prioritized)
-    all_queries = search.plan_queries(cv_profile, location, limit=search.MAX_QUERIES * 2)
-    queries = all_queries[:search.MAX_QUERIES]
-    _tlog(f"stage 2/5: {len(queries)} parallel Serper searches")
+    # Stage 2 — single-shot Serper (over-provision queries; no round-2)
+    queries = search.plan_queries(cv_profile, location, limit=cfg.max_queries)
+    _tlog(f"stage 2/6: {len(queries)} parallel Serper searches")
     for q in queries:
         _tlog(f"  query: {q}")
     outcome = search.run_searches(queries)
@@ -119,81 +147,69 @@ def run_pipeline(
           f"({sum(c.seen_before for c in outcome.candidates)} seen in previous runs)")
     notify(2, "Search")
 
-    # Stage 3 — parallel link verification (code, not LLM). Broken/unreachable
-    # links are dropped outright; a second search round compensates.
-    _tlog("stage 3/5: parallel link verification")
+    # Stage 3 — verify
+    _tlog("stage 3/6: parallel link verification")
     candidates = _verified_candidates(outcome.candidates)
     _tlog(f"  {len(candidates)} candidates with live, trusted links")
 
-    round2_queries = [q for q in all_queries[len(queries):] if q not in queries]
-    if len(candidates) < TARGET_JOBS and round2_queries:
-        _tlog(f"  only {len(candidates)} verified — running {len(round2_queries)} more searches")
-        for q in round2_queries:
-            _tlog(f"  query: {q}")
-        outcome2 = search.run_searches(round2_queries)
-        result.errors.extend(outcome2.errors)
-        known = {c.url for c in candidates}
-        fresh = [c for c in outcome2.candidates if c.url not in known]
-        extra_verified = _verified_candidates(fresh)
-        candidates.extend(extra_verified)
-        queries = queries + round2_queries
-        _tlog(f"  round 2 added {len(extra_verified)} verified candidates "
-              f"(total {len(candidates)})")
-
-    # Prefer postings whose title/snippet match the primary target title before
-    # we spend LLM tokens enriching/scoring them.
     candidates = search.rank_by_title_relevance(candidates, cv_profile)
-    candidates = candidates[:MAX_CANDIDATES_TO_ENRICH]
+    candidates = candidates[: cfg.max_candidates_to_enrich]
     _tlog(f"  enriching top {len(candidates)} by title relevance")
-    _tlog(f"stage 3/5: fetching {len(candidates)} pages + Haiku extraction")
+
+    # Stage 4 — enrich
+    _tlog(f"stage 4/6: fetching {len(candidates)} pages + Haiku extraction")
     enrich.fetch_pages(candidates)
     jobs, usages = enrich.extract_jobs(candidates, job_preferences)
     result.usages.extend(usages)
     _tlog(f"  {len(jobs)} open jobs extracted")
 
-    # Stage 4b — Sonnet gap-filler agent, only when needed
-    if len(jobs) < MIN_JOBS_BEFORE_FALLBACK:
-        _tlog(f"  only {len(jobs)} jobs — invoking Sonnet fallback researcher")
-        from hunt_job.steps.research_fallback import find_more_candidates
-
-        extra, usages = find_more_candidates(
-            cv_profile, location,
-            needed=TARGET_JOBS - len(jobs),
-            exclude_urls={j.link for j in jobs},
-            tried_queries=queries,
-            preferences=job_preferences,
-        )
-        result.usages.extend(usages)
-        if extra:
-            extra = _verified_candidates(extra)[:MAX_CANDIDATES_TO_ENRICH]
-            enrich.fetch_pages(extra)
-            more_jobs, usages = enrich.extract_jobs(extra, job_preferences)
-            result.usages.extend(usages)
-            jobs.extend(more_jobs)
-            _tlog(f"  fallback added {len(more_jobs)} jobs")
-
-    jobs = enrich.sort_jobs_newest_first(jobs)[:TARGET_JOBS]
     try:
         jobs_store.record_jobs(jobs)
     except Exception as exc:
         result.errors.append(f"jobs_store: {exc}")
     notify(3, "Verify + extract")
 
-    # Stage 5 — scoring (LLM sub-scores, math in code)
-    _tlog(f"stage 4/5: scoring {len(jobs)} jobs (Haiku, batched)")
-    matched, usages = match.score_jobs(jobs, cv_profile, job_preferences)
+    # Stage 5 — score all → select top N; one Sonnet fallback if still thin
+    _tlog(f"stage 5/6: scoring {len(jobs)} jobs (Haiku, batched)")
+    scored, usages = match.score_jobs(jobs, cv_profile, job_preferences)
     result.usages.extend(usages)
-    matched, weak_fallback = match.filter_weak_matches(matched)
+    matched, weak_fallback, audit = match.select_top_matches(scored)
+    _log_selection_audit(scored, audit)
+
+    if match.needs_sonnet_fallback(len(matched)):
+        needed = max(0, cfg.target_jobs - len(matched))
+        _tlog(f"  sonnet fallback: only {len(matched)} matched — seeking {needed} more")
+        more_jobs, usages = _fallback_enrich(
+            cv_profile, location, job_preferences, queries, jobs, needed=needed,
+        )
+        result.usages.extend(usages)
+        if more_jobs:
+            jobs.extend(more_jobs)
+            try:
+                jobs_store.record_jobs(more_jobs)
+            except Exception as exc:
+                result.errors.append(f"jobs_store: {exc}")
+            extra_scored, usages = match.score_jobs(
+                more_jobs, cv_profile, job_preferences,
+            )
+            result.usages.extend(usages)
+            scored = scored + extra_scored
+            matched, weak_fallback, audit = match.select_top_matches(scored)
+            _log_selection_audit(scored, audit)
+            _tlog(f"  sonnet fallback added {len(more_jobs)} jobs")
+        else:
+            _tlog("  sonnet fallback: no new candidates")
+
     result.matched = matched
     if weak_fallback:
-        _tlog(f"  no job scored >= {match.MIN_MATCH_SCORE}% — keeping "
+        _tlog(f"  no job scored >= {cfg.min_match_score}% — keeping "
               f"{len(matched)} weak fallback(s)")
     else:
-        _tlog(f"  {len(matched)} jobs scored >= {match.MIN_MATCH_SCORE}%")
+        _tlog(f"  {len(matched)} jobs scored >= {cfg.min_match_score}%")
     notify(4, "Match scoring")
 
-    # Stage 6 — improvement suggestions + report prose
-    _tlog("stage 5/5: CV improvements + report")
+    # Stage 6 — improve + report
+    _tlog("stage 6/6: CV improvements + report")
     try:
         improvements, usages = improve.suggest_improvements(cv_profile, matched)
         result.usages.extend(usages)
@@ -202,11 +218,10 @@ def run_pipeline(
         improvements = ImproveSuggestions()
     result.improvements = improvements
 
-    # Stage 7 — deterministic report (no LLM)
     weak_note = ""
     if weak_fallback:
         weak_note = (
-            f"No posting scored above {match.MIN_MATCH_SCORE}% match — showing the "
+            f"No posting scored above {cfg.min_match_score}% match — showing the "
             "closest weak matches. Broaden preferences or refresh the CV title focus."
         )
     elif not matched:
@@ -224,22 +239,78 @@ def run_pipeline(
 
     result.elapsed_seconds = time.perf_counter() - start
     total_tokens = sum(u.total_tokens for u in result.usages)
+    _log_stage_usage(result.usages)
     _tlog(f"done: {len(matched)} matched jobs, {total_tokens:,} tokens, "
           f"{result.elapsed_seconds:.1f}s")
     return result
 
 
-def _verified_candidates(candidates: list) -> list:
-    """Keep only candidates whose links are confirmed live (2xx/3xx) on a
-    trusted job board.
+def _log_stage_usage(usages: list[LLMUsage]) -> None:
+    """Break down prompt/completion tokens and call count per pipeline stage."""
+    if not usages:
+        return
+    by_stage: dict[str, dict[str, int]] = {}
+    for u in usages:
+        stage = u.stage or "unknown"
+        bucket = by_stage.setdefault(stage, {"calls": 0, "prompt": 0, "completion": 0})
+        bucket["calls"] += 1
+        bucket["prompt"] += u.prompt_tokens
+        bucket["completion"] += u.completion_tokens
+    for stage, b in sorted(by_stage.items(), key=lambda kv: -(kv[1]["prompt"] + kv[1]["completion"])):
+        total = b["prompt"] + b["completion"]
+        _tlog(
+            f"  token breakdown: {stage:<10} calls={b['calls']:<3} "
+            f"prompt={b['prompt']:>7,} completion={b['completion']:>7,} total={total:>7,}"
+        )
 
-    Anything we cannot open — 404/410, 403 walls, connection errors — is
-    dropped: in practice these URLs are usually broken or junk search results,
-    and shipping them in the report wastes the candidate's time. The pipeline
-    compensates with a second search round and the fallback researcher.
-    Only confirmed-dead links (404/410) are cached in the jobs store, so a
-    board that merely rate-limited us today will be retried on the next run.
-    """
+    # Persist the over-max_tokens diagnostic (llm_client only print()s it,
+    # which is lost once the terminal scrolls) — one sample per stage is
+    # enough to see the pattern without flooding the log.
+    seen_stage_notes: set[str] = set()
+    for u in usages:
+        if not u.note or u.stage in seen_stage_notes:
+            continue
+        seen_stage_notes.add(u.stage)
+        _tlog(f"  diagnostic [{u.stage or 'unknown'}]: {u.note}")
+
+
+def _fallback_enrich(
+    cv_profile: CVProfile,
+    location: str,
+    job_preferences: str,
+    queries: list[str],
+    existing_jobs: list[JobItem],
+    *,
+    needed: int,
+) -> tuple[list[JobItem], list[LLMUsage]]:
+    """Run Sonnet researcher, verify, fetch, and extract additional jobs."""
+    from hunt_job import settings as settings_mod
+    from hunt_job.steps.research_fallback import find_more_candidates
+
+    if needed <= 0:
+        return [], []
+
+    usages: list[LLMUsage] = []
+    extra, fb_usages = find_more_candidates(
+        cv_profile, location,
+        needed=needed,
+        exclude_urls={j.link for j in existing_jobs},
+        tried_queries=queries,
+        preferences=job_preferences,
+    )
+    usages.extend(fb_usages)
+    if not extra:
+        return [], usages
+
+    extra = _verified_candidates(extra)[: settings_mod.settings.max_candidates_to_enrich]
+    enrich.fetch_pages(extra)
+    more_jobs, extract_usages = enrich.extract_jobs(extra, job_preferences)
+    usages.extend(extract_usages)
+    return more_jobs, usages
+
+
+def _verified_candidates(candidates: list) -> list:
+    """Keep only candidates whose links are confirmed live on a trusted board."""
     statuses = verify.verify_links([c.url for c in candidates])
     kept = []
     for c in candidates:

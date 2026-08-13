@@ -33,12 +33,17 @@ MODEL_PRICING: dict[str, dict[str, float]] = {
 def _resolve_pricing(model: str) -> dict[str, float]:
     if model in MODEL_PRICING:
         return MODEL_PRICING[model]
-    # Strip provider prefix / region and retry a loose match.
+    # Strip provider prefix / region and retry a loose match. Bidirectional
+    # substring check: handles both a bare alias ("claude-haiku-4-5") and a
+    # dated snapshot ("claude-haiku-4-5-20251001") matching each other —
+    # `short in key` alone missed the snapshot case and silently priced it
+    # as Sonnet (the fallback below), inflating reported cost ~3x.
     short = model.split("/")[-1]
     for key, price in MODEL_PRICING.items():
-        if short in key:
+        key_short = key.split("/")[-1]
+        if short in key_short or key_short in short:
             return price
-    # Fall back to Sonnet (conservative / upper bound) if unknown.
+    # Fall back to Sonnet (conservative / upper bound) if truly unknown.
     return MODEL_PRICING["anthropic/claude-sonnet-4-6"]
 
 

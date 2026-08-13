@@ -13,13 +13,18 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 from hunt_job.schemas import EnrichedJobEntry, EnrichedJobList, JobItem
+from hunt_job import settings as settings_mod
 from hunt_job.steps.search import SearchCandidate
 from hunt_job.utils.llm_client import MODEL_CHEAP, LLMUsage, chat_model
 
 FETCH_TIMEOUT = 10
 MAX_FETCH_WORKERS = 8
-PAGE_TEXT_LIMIT = 5000       # chars of page text per job passed to the LLM
-JOBS_PER_LLM_CALL = 4
+# Moderate cut from 5000 (was 2500 pre-"optimize" commit). Safe to lower now
+# that match.py caps match_score for jobs with no extracted skills/company —
+# a truncated JD degrades to "correctly filtered as low-confidence" instead
+# of "falsely scored as a strong match" (see match.py score_jobs).
+PAGE_TEXT_LIMIT = 3500       # chars of page text per job passed to the LLM
+JOBS_PER_LLM_CALL = settings_mod.settings.enrich_jobs_per_llm_call
 
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -119,11 +124,6 @@ Rules:
 - violates_preferences: true ONLY when the posting clearly violates these candidate
   preferences (unconfirmed criteria do NOT count as violations):
   {preferences}
-
-Examples of is_open_posting:
-- true: search title/snippet describe one role, even if page text is a login wall or missing.
-- true: page has responsibilities / requirements for a single role.
-- false: page says "this job is no longer available" or lists many unrelated openings.
 
 Postings:
 {postings}
@@ -232,8 +232,8 @@ def _posting_block(idx: int, c: SearchCandidate) -> str:
     elif is_soft_blocked_page(c.page_text):
         parts.append(
             "Page text: (login/paywall/blocked — treat as OPEN unless the snippet "
-            "clearly says expired/closed; extract from title + snippet)\n"
-            f"Blocked page excerpt: {c.page_text[:400]}"
+            "clearly says expired/closed; extract from title + snippet only, "
+            "leave required_skills/benefits empty rather than guessing)"
         )
     else:
         parts.append(f"Page text: {c.page_text}")
@@ -251,8 +251,8 @@ def extract_jobs(
     dropped_prefs = 0
     kept_soft_block = 0
 
-    for start in range(0, len(candidates), JOBS_PER_LLM_CALL):
-        batch = candidates[start:start + JOBS_PER_LLM_CALL]
+    for start in range(0, len(candidates), settings_mod.settings.enrich_jobs_per_llm_call):
+        batch = candidates[start:start + settings_mod.settings.enrich_jobs_per_llm_call]
         postings = "\n\n".join(_posting_block(i, c) for i, c in enumerate(batch))
         prompt = (
             _EXTRACT_PROMPT
@@ -263,6 +263,7 @@ def extract_jobs(
         try:
             result, batch_usages = chat_model(
                 prompt, EnrichedJobList, model=MODEL_CHEAP, max_tokens=2000, temperature=0.1,
+                stage="enrich",
             )
             usages.extend(batch_usages)
         except Exception as exc:
