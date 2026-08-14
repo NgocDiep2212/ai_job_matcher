@@ -106,7 +106,8 @@ hunt_job/
 │   │   ├── metrics.py           # Exact per-call token + cost accounting
 │   │   ├── api_errors.py        # Proxy quota / rate-limit user messages
 │   │   ├── proxy_client.py      # Proxy User-Agent interceptor + throttle (gwai needs this)
-│   │   └── json_parse.py        # Strip ```json fences, validate Pydantic models
+│   │   ├── json_parse.py        # Strip ```json fences, validate Pydantic models
+│   │   └── trace.py             # Dumps outputs/run_trace.json (see Evaluation)
 │   ├── pipeline.py              # Orchestrator: runs stages in order
 │   ├── schemas.py               # CVProfile · JobItem · EnrichedJobList · JobScore · …
 │   └── main.py                  # CLI entry: run(cv_path, location)
@@ -114,10 +115,14 @@ hunt_job/
 ├── scripts/
 │   ├── benchmark.py             # N runs + cost/token charts
 │   ├── smoke_test.py            # Offline checks (no API calls)
+│   ├── eval_ranking.py          # Ranking regression eval (real LLM calls; see Evaluation)
+│   ├── eval_extraction.py       # Extraction-accuracy eval vs. hand-labeled JDs (see Evaluation)
+│   ├── fixtures/
+│   │   └── extraction_ground_truth.json  # 10 real, labeled job postings
 │   └── html_to_cv_pdf.py        # HTML CV → PDF (Playwright)
 ├── docs/
 │   └── ARCHITECTURE.md          # System design
-├── outputs/                     # Reports, jobs.db, cv_cache — gitignored
+├── outputs/                     # Reports, jobs.db, cv_cache, run_trace.json — gitignored
 ├── .env                         # API keys — gitignored
 └── .env.example                 # Template
 ```
@@ -222,6 +227,15 @@ uv run python scripts/smoke_test.py
 uv run python scripts/benchmark.py --runs 3
 ```
 
+### Evaluation (ranking + extraction accuracy, real API cost)
+
+```bash
+uv run python scripts/eval_ranking.py       # ranking regression, 3 CV domains
+uv run python scripts/eval_extraction.py    # extraction accuracy vs. 10 labeled real JDs
+```
+
+See [Evaluation](#evaluation) below for what each layer actually checks.
+
 ### HTML CV → PDF
 
 ```bash
@@ -239,8 +253,28 @@ uv run python scripts/html_to_cv_pdf.py <file.html> outputs/cv.pdf
 | `outputs/my_cv_updated.docx` | Suggested CV after improvements |
 | `outputs/run_history.jsonl` | Per-run token / cost history |
 | `outputs/pipeline.log` | Stage logs for the latest run (dev; not shown in UI) |
+| `outputs/run_trace.json` | Full structured dump of the latest run — every candidate, every enriched job, every scored job (not just the survivors), and the selection audit. See [Evaluation](#evaluation) |
 | `outputs/jobs.db` | SQLite: seen jobs + dead links |
 | `outputs/cv_cache/` | Cached CV profiles by hash |
+
+---
+
+## Evaluation
+
+Four layers, ordered by cost — free/deterministic first, real-API-cost and targeted last. None of them individually prove the pipeline is "good"; together they catch different failure classes.
+
+| Layer | What | Cost | When to run |
+|---|---|---|---|
+| **1. Code correctness** — `scripts/smoke_test.py` | ~100 assertions: match-score math, query planner, trusted-domain check, dedup, and the `score_jobs`/`enrich` guards (low-confidence cap, verbatim-skill filter) — plus fault-injection tests that mock `litellm.completion` to verify a proxy rejecting `"thinking"`, malformed JSON, or a batch call raising outright all degrade gracefully instead of crashing | Free, offline, ~seconds | Every commit |
+| **2. Cost / performance** — `scripts/benchmark.py` | N real pipeline runs → token/USD/latency, exported as charts (`outputs/benchmark_*.png`) | Real API cost | Before/after a change that could affect cost or latency |
+| **3. Observability** — `outputs/run_trace.json` | Not a test — a full structured dump of the latest run's intermediate state (see [Output](#output)). Exists so failures 4 and 5 have real data to build fixtures from, and so a bad ranking can be debugged after the fact instead of guessed at | Free (byproduct of any real run) | Automatic on every `run_pipeline()` call |
+| **4. LLM output quality** — `scripts/eval_ranking.py` + `scripts/eval_extraction.py` | Two targeted evals, both against real data pulled from a captured `run_trace.json`, not hand-invented fixtures: **ranking** — a known real failure mode (an "AI Automation Engineer" CV must never rank a completely off-domain job like "BIM Engineer" above an on-domain one) asserted across 3 CV domains (AI Automation, Marketing, Finance); **extraction accuracy** — `enrich.py`'s field extraction checked against 10 real job postings hand-labeled by independently reading the fetched page text (see caveat below) | Real API cost (a handful of batched Haiku calls) | Before touching `match.py`'s prompt/weights or `enrich.py`'s prompt |
+
+**Why not more LLM-as-judge, and why ranking over absolute scores:** there's no ground truth for whether a `skill_overlap` of 73 is "correct" — the actual product decision is the `HJ_MIN_MATCH_SCORE` cut and the resulting order, so layer 4's ranking eval asserts that decision directly (on-domain always outranks off-domain) rather than grading an arbitrary number. Where a real guard against hallucination already exists in code (`match.py`'s verbatim-skill filter, the low-confidence score cap), the test asserts *that*, not an LLM's opinion of the LLM's own output — grading a model with itself, with no ground truth, mostly measures "does this sound plausible," not correctness.
+
+**Ground-truth caveat for `eval_extraction.py`:** `scripts/fixtures/extraction_ground_truth.json` was labeled by Claude reading each posting's real fetched text directly, independently of running the pipeline's own extraction first — a reasonable proxy (an independent reader, not the same model/prompt being graded), but **not verified by a human recruiter or domain expert**. Each fixture entry's `notes` field states the reasoning behind its label so it can be sanity-checked, not just trusted.
+
+**Known gaps, not yet covered:** CV diversity beyond 3 synthetic/real domains; consistency/variance bounds across repeated runs (anecdotally, a borderline job's score has swung 72→48→72 across reruns — real LLM variance, not asserted against any threshold); no CI gate (layers 2 and 4 cost real money, so they're run manually, not on every push).
 
 ---
 
